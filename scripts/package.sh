@@ -30,7 +30,8 @@ AstraDrive: https://github.com/Antimatter543/astradrive
 License: GPL-3.0-or-later, in full at /usr/share/common-licenses/GPL-3
 EOF
 
-# The libraries the programs need. Not those of the Dolphin plugins: only
+# The libraries the programs need, and what they draw their icons with, which
+# GTK only recommends. Not those of the Dolphin plugins: only
 # Dolphin loads them, and it brings its own.
 mkdir -p "${WORK}/debian" "${ROOT}/DEBIAN"
 echo "Source: astradrive" > "${WORK}/debian/control"
@@ -41,7 +42,7 @@ Version: ${VERSION}
 Architecture: ${ARCH}
 Maintainer: Antimatter543 <antimatter543@users.noreply.github.com>
 Installed-Size: $(du -sk "${ROOT}/usr" | cut -f1)
-Depends: fuse3, ${LIBS}
+Depends: adwaita-icon-theme, fuse3, librsvg2-common, ${LIBS}
 Recommends: gnome-keyring | kwalletmanager
 Section: net
 Priority: optional

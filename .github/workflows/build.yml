@@ -19,7 +19,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  LIBRARIES: libgtk-4-dev libadwaita-1-dev fuse3 g++ make qtbase5-dev libkf5kio-dev
+  LIBRARIES: libgtk-4-dev libadwaita-1-dev librsvg2-common fuse3 g++ make qtbase5-dev libkf5kio-dev
 
 jobs:
   check:

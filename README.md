@@ -56,7 +56,7 @@ Open AstraDrive and sign in. From then on it starts with your session; *Preferen
 Needs Rust 1.92 or newer, FUSE 3, GTK 4.14 and libadwaita 1.5. On Ubuntu 24.04:
 
 ```sh
-sudo apt install fuse3 libgtk-4-dev libadwaita-1-dev
+sudo apt install fuse3 libgtk-4-dev libadwaita-1-dev librsvg2-common
 sudo apt install g++ make qtbase5-dev libkf5kio-dev   # for the Dolphin menu and icons
 scripts/install-user.sh                               # only for you, no root; --uninstall removes it
 scripts/package.sh                                    # or this: makes the .deb, in dist/
