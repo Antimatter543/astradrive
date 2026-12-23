@@ -102,6 +102,7 @@ where
 
     fn open_conflicts(&self, account: &Account) -> Result<Vec<Conflict>, PortError> {
         let mut folders = Folders::default();
+        let settings = self.settings.load()?;
         let mut conflicts = Vec::new();
         for Activity { seq, at, happened } in self.log.conflicts(&account.id)? {
             let What::Conflict { with, .. } = &happened.what else {
@@ -109,7 +110,11 @@ where
             };
             let mine = self.index.item(&account.id, &happened.id)?;
             let drives = self.index.item(&account.id, with)?;
-            if let (Some(mine), Some(drives)) = (mine, drives) {
+            if let (Some(mine), Some(drives)) = (mine, drives)
+                // The index still has what is in a deleted folder.
+                && names::path_of(self.index, &account.id, &settings, &mine.id)?.is_some()
+                && names::path_of(self.index, &account.id, &settings, &drives.id)?.is_some()
+            {
                 conflicts.push(Conflict {
                     seq,
                     at,
@@ -571,6 +576,13 @@ mod tests {
         assert!(matches!(refused, Err(AppError::ChangedAgain)));
         assert!(w.drive.has("copy"));
         let gone = [ItemChange::Removed(DriveItemId::new("a"))];
+        w.index.apply(&w.ana.id, &gone, None).unwrap();
+        assert!(w.activities().conflicts(&w.ana).unwrap().is_empty());
+
+        // Or both are, with their folder.
+        let w = world().await;
+        w.conflict();
+        let gone = [ItemChange::Removed(DriveItemId::new("docs"))];
         w.index.apply(&w.ana.id, &gone, None).unwrap();
         assert!(w.activities().conflicts(&w.ana).unwrap().is_empty());
     }

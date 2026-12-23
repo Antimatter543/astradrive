@@ -1,7 +1,7 @@
 //! What is told about what happened.
 
 use super::*;
-use crate::ports::{Happened, Place, What};
+use crate::ports::{Happened, ItemChange, Place, What};
 
 fn told(happened: &[Happened]) -> Vec<String> {
     let mut told: Vec<_> = happened
@@ -129,8 +129,14 @@ async fn a_conflict_tells_which_two_files_it_is_about() {
     assert_eq!((done.id, done.name.as_str()), (copy.id, "a.txt"));
     let with = DriveItemId::new("a");
     assert_eq!(done.what, What::Conflict { with, kept: None });
-    let news = w.update().await.unwrap().elsewhere;
-    assert_eq!(told(&news), ["Edited a.txt in docs"]);
+    // Known at once as it is in Drive, for the user to decide.
+    let drives = w.index.item(&w.account.id, &DriveItemId::new("a")).unwrap();
+    assert_eq!(version_of(&drives.unwrap()), md5_of(b"theirs"));
+    assert!(!w.drive.pending().is_ours(&ItemChange::Changed(
+        w.fake().find("docs", "a.txt").unwrap()
+    )));
+    // The conflict says it already.
+    assert_eq!(w.update().await.unwrap().elsewhere, []);
 
     // The next edit of the copy is only that.
     let b = w.node("a (conflict).txt").await;

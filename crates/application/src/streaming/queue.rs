@@ -97,6 +97,11 @@ impl Pending {
             let ours = self.ours.entry(item.id.clone()).or_default();
             ours.insert(version_of(item));
         }
+        self.found(now)
+    }
+
+    /// Like `confirm`, for how it was found in Drive, whoever did that.
+    pub(super) fn found(&mut self, now: ItemChange) -> ItemChange {
         self.confirmed.insert(now.id().clone(), now.clone());
         self.project(now)
     }

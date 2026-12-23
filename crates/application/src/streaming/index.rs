@@ -3,6 +3,7 @@
 //! Drive, also offline and right after a restart.
 
 use std::collections::{HashMap, HashSet};
+use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -370,8 +371,19 @@ impl<D: DriveService> IndexedDrive<D> {
     pub(super) fn record(&self, now: ItemChange) {
         let mut pending = self.pending();
         let shown = pending.confirm(now);
+        self.show(&shown);
+    }
+
+    /// Records how an item was found in Drive, changed by someone else.
+    pub(super) fn record_found(&self, item: DriveItem) {
+        let mut pending = self.pending();
+        let shown = pending.found(ItemChange::Changed(item));
+        self.show(&shown);
+    }
+
+    fn show(&self, now: &ItemChange) {
         if self.ready() {
-            let _ = self.index.apply(&self.account, &[shown], None);
+            let _ = self.index.apply(&self.account, slice::from_ref(now), None);
             self.changed();
         }
     }

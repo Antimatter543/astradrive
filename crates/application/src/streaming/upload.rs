@@ -497,6 +497,9 @@ where
                                 }
                                 return Ok(self.staged_file(key).map_or(Next::Gone, Next::Send));
                             }
+                            // The user may decide between the two at once,
+                            // before the change feed tells of this one.
+                            self.drive.record_found(current.clone());
                             let name = conflict_copy_name(&file.name, &(self.conflict_label)());
                             (name, current.parents.first().cloned(), true)
                         }
