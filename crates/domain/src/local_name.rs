@@ -41,18 +41,15 @@ fn escape_html(value: &str) -> String {
 }
 
 /// Local files never uploaded: temporary and lock files of common editors and
-/// file managers, and AstraDrive's own partial downloads.
+/// file managers.
 pub fn is_ignored(name: &str) -> bool {
     const PREFIXES: [&str; 3] = [".~lock.", "~$", ".goutputstream-"];
-    const SUFFIXES: [&str; 5] = [".swp", ".swo", ".swx", "~", PARTIAL_SUFFIX];
+    const SUFFIXES: [&str; 4] = [".swp", ".swo", ".swx", "~"];
     const NAMES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
     PREFIXES.iter().any(|p| name.starts_with(p))
         || SUFFIXES.iter().any(|s| name.ends_with(s))
         || NAMES.contains(&name)
 }
-
-/// Suffix of files being downloaded (see the local filesystem adapter).
-pub const PARTIAL_SUFFIX: &str = ".astradrive-part";
 
 /// Name of the copy that keeps local changes when a file also changed in
 /// Drive: `report (conflicted copy 2026-10-23 14-30).pdf`.
@@ -98,21 +95,12 @@ pub fn local_name(name: &str, kind: &ItemKind) -> String {
 }
 
 /// Assigns unique local names to the items of one folder. Clashing names get a
-/// numeric suffix (`report (2).pdf`), in id order. Deterministic: the same
-/// input always yields the same names, so items do not swap names between
-/// syncs.
+/// numeric suffix (`report (2).pdf`), in id order. An item keeps the name it
+/// already has locally (`previous`) while that name still stands for its Drive
+/// name (the name itself or a numbered variant of it) and no other item keeps
+/// it. Siblings that join or leave then never rename the local copies already
+/// there: newcomers get the names left free.
 pub fn assign_names<'a>(
-    items: impl IntoIterator<Item = (&'a DriveItemId, String)>,
-) -> BTreeMap<DriveItemId, String> {
-    assign_names_keeping(items, |_| None)
-}
-
-/// Like [`assign_names`], but an item keeps the name it already has locally
-/// (`previous`) while that name still stands for its Drive name (the name
-/// itself or a numbered variant of it) and no other item keeps it. Siblings
-/// that join or leave then never rename the local copies already there:
-/// newcomers get the names left free.
-pub fn assign_names_keeping<'a>(
     items: impl IntoIterator<Item = (&'a DriveItemId, String)>,
     previous: impl Fn(&DriveItemId) -> Option<String>,
 ) -> BTreeMap<DriveItemId, String> {
@@ -248,7 +236,6 @@ mod tests {
             ".goutputstream-AB12",
             "notes.txt.swp",
             "a.txt~",
-            ".a.txt.astradrive-part",
             ".DS_Store",
         ] {
             assert!(is_ignored(name), "{name}");
@@ -288,12 +275,15 @@ mod tests {
     #[test]
     fn clashing_names_get_numeric_suffixes() {
         let ids: Vec<_> = ["c", "a", "b", "d"].map(DriveItemId::new).into();
-        let names = assign_names([
-            (&ids[0], "report.pdf".to_owned()),
-            (&ids[1], "report.pdf".to_owned()),
-            (&ids[2], "report (2).pdf".to_owned()),
-            (&ids[3], "notes".to_owned()),
-        ]);
+        let names = assign_names(
+            [
+                (&ids[0], "report.pdf".to_owned()),
+                (&ids[1], "report.pdf".to_owned()),
+                (&ids[2], "report (2).pdf".to_owned()),
+                (&ids[3], "notes".to_owned()),
+            ],
+            |_| None,
+        );
         // "a" sorts first and keeps the name; "c" skips the taken "(2)".
         assert_eq!(names[&ids[1]], "report.pdf");
         assert_eq!(names[&ids[0]], "report (3).pdf");
@@ -311,15 +301,15 @@ mod tests {
             _ => None,
         };
         // "a" sorts first but joined last: it takes the first free name.
-        let names = assign_names_keeping(items(), previous);
+        let names = assign_names(items(), previous);
         assert_eq!(names[&ids[0]], "report (3).pdf");
         assert_eq!(names[&ids[1]], "report.pdf");
         assert_eq!(names[&ids[2]], "report (2).pdf");
 
         // "b" left: "c" keeps its number, and the plain name waits for a newcomer.
-        let names = assign_names_keeping([(&ids[2], "report.pdf".to_owned())], previous);
+        let names = assign_names([(&ids[2], "report.pdf".to_owned())], previous);
         assert_eq!(names[&ids[2]], "report (2).pdf");
-        let names = assign_names_keeping(
+        let names = assign_names(
             [
                 (&ids[0], "report.pdf".to_owned()),
                 (&ids[2], "report.pdf".to_owned()),
@@ -340,8 +330,7 @@ mod tests {
             "b" | "c" => Some("report (4).pdf".to_owned()),
             _ => None,
         };
-        let names =
-            assign_names_keeping(ids.iter().map(|id| (id, "report.pdf".to_owned())), previous);
+        let names = assign_names(ids.iter().map(|id| (id, "report.pdf".to_owned())), previous);
         assert_eq!(names[&ids[0]], "report.pdf");
         assert_eq!(names[&ids[1]], "report (4).pdf");
         assert_eq!(names[&ids[2]], "report (2).pdf");
@@ -351,7 +340,7 @@ mod tests {
     fn a_kept_name_wins_over_another_items_plain_name() {
         // "b" was "report (2).pdf" before a file literally named so appeared.
         let ids: Vec<_> = ["a", "b"].map(DriveItemId::new).into();
-        let names = assign_names_keeping(
+        let names = assign_names(
             [
                 (&ids[0], "report (2).pdf".to_owned()),
                 (&ids[1], "report.pdf".to_owned()),

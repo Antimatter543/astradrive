@@ -15,7 +15,7 @@ pub use auth::{
 pub use block_cache::{BlockCache, BlockKey};
 pub use credentials::CredentialStore;
 pub use drive::{
-    ChangedItems, DriveAccountInfo, DriveService, FileReader, ItemChange, UploadTarget,
+    ChangedItems, DriveAccountInfo, DriveService, FileReader, ItemChange, Trashed, UploadTarget,
 };
 pub use drive_index::{DriveIndex, IndexStatus, LocalChange, QueuedChange};
 pub use error::PortError;

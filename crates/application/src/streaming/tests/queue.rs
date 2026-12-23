@@ -1,9 +1,11 @@
 //! Folders and names changed here first, and in Drive later.
 
+use astradrive_domain::Capabilities;
+
 use super::*;
 
-impl IndexWorld {
-    async fn at(&self, path: &str) -> Option<NodeId> {
+impl World {
+    pub(super) async fn at(&self, path: &str) -> Option<NodeId> {
         let mut node = ROOT;
         for name in path.split('/').filter(|p| !p.is_empty()) {
             node = self.fs().lookup(node, name).await.unwrap()?.attr.id;
@@ -11,11 +13,11 @@ impl IndexWorld {
         Some(node)
     }
 
-    async fn dir(&self, path: &str) -> NodeId {
+    pub(super) async fn dir(&self, path: &str) -> NodeId {
         self.at(path).await.unwrap_or_else(|| panic!("no {path}"))
     }
 
-    async fn mv(&self, from: &str, to: &str) {
+    pub(super) async fn mv(&self, from: &str, to: &str) {
         let ((dir, name), (new_dir, new_name)) =
             (from.rsplit_once('/').unwrap(), to.rsplit_once('/').unwrap());
         let (dir, new_dir) = (self.dir(dir).await, self.dir(new_dir).await);
@@ -25,18 +27,18 @@ impl IndexWorld {
             .unwrap();
     }
 
-    async fn mkdir(&self, path: &str) {
+    pub(super) async fn mkdir(&self, path: &str) {
         let (dir, name) = path.rsplit_once('/').unwrap();
         self.fs().mkdir(self.dir(dir).await, name).await.unwrap();
     }
 
-    async fn rm(&self, path: &str) {
+    pub(super) async fn rm(&self, path: &str) {
         let (dir, name) = path.rsplit_once('/').unwrap();
         self.fs().unlink(self.dir(dir).await, name).await.unwrap();
     }
 
     /// As file managers do; returns the folder it is in then.
-    async fn to_trash(&self, path: &str) -> NodeId {
+    pub(super) async fn to_trash(&self, path: &str) -> NodeId {
         let (dir, name) = path.rsplit_once('/').unwrap();
         let trash = self.fs().mkdir(ROOT, ".Trash-1000").await.unwrap().attr.id;
         let files = self.fs().mkdir(trash, "files").await.unwrap().attr.id;
@@ -45,7 +47,7 @@ impl IndexWorld {
         files
     }
 
-    async fn write(&self, path: &str, text: &str) {
+    pub(super) async fn write(&self, path: &str, text: &str) {
         let (dir, name) = path.rsplit_once('/').unwrap();
         let node = self.fs().create(self.dir(dir).await, name).await.unwrap();
         self.fs().hold(node.attr.id);
@@ -53,7 +55,7 @@ impl IndexWorld {
         self.fs().release(node.attr.id).unwrap();
     }
 
-    fn restart(self) -> Self {
+    pub(super) fn restarted(self) -> Self {
         let restarted = Self {
             state: StreamState::new(self.state.config),
             drive: self.drive.restarted(),
@@ -64,7 +66,7 @@ impl IndexWorld {
     }
 
     /// Everything shown in My Drive, as sorted paths.
-    async fn shown(&self) -> Vec<String> {
+    pub(super) async fn shown(&self) -> Vec<String> {
         let mut found = Vec::new();
         let mut left = vec![(String::new(), self.dir("My Drive").await)];
         while let Some((path, dir)) = left.pop() {
@@ -81,7 +83,7 @@ impl IndexWorld {
     }
 
     /// Everything in Drive, the same way; names there may have no extension.
-    fn in_drive(&self) -> Vec<String> {
+    pub(super) fn in_drive(&self) -> Vec<String> {
         let mut found = Vec::new();
         let mut left = vec![(String::new(), "root".to_owned())];
         while let Some((path, dir)) = left.pop() {
@@ -118,7 +120,12 @@ impl IndexWorld {
             Some((_, extension)) => format!(".{extension}"),
             None => String::new(),
         };
-        match (pick(4), item.kind) {
+        match (pick(5), item.kind) {
+            (4, ItemKind::Folder) => {
+                let name = format!("n{step}.txt");
+                self.fake()
+                    .add_content(id, &format!("n{step}"), &name, "new");
+            }
             (0, _) => self.fake().rename(id, &format!("e{step}{extension}")),
             (1, ItemKind::File { .. }) => self.fake().move_to(id, "root"),
             (2, ItemKind::File { .. }) => {
@@ -128,6 +135,39 @@ impl IndexWorld {
         }
     }
 
+    pub(super) async fn rmdir(&self, path: &str) {
+        let (dir, name) = path.rsplit_once('/').unwrap();
+        self.fs().rmdir(self.dir(dir).await, name).await.unwrap();
+    }
+
+    /// Out of the desktop trash, to `to`.
+    pub(super) async fn take_from_trash(&self, name: &str, to: &str) {
+        let files = self.dir(".Trash-1000/files").await;
+        let (dir, new_name) = to.rsplit_once('/').unwrap();
+        let dir = self.dir(dir).await;
+        self.fs().rename(files, name, dir, new_name).await.unwrap();
+    }
+
+    /// Online again, until nothing is left to do. Returns what was undone.
+    pub(super) async fn finish(&self) -> Vec<String> {
+        self.set_offline(false);
+        self.update().await.unwrap();
+        let mut undone = Vec::new();
+        for _ in 0..3 {
+            undone.extend(self.send().await.unwrap());
+            self.upload().await;
+        }
+        assert_eq!(self.drive.queued(), 0);
+        assert_eq!(self.state.waiting().files, 0);
+        self.update().await.unwrap();
+        assert_eq!(self.shown().await, self.in_drive());
+        undone
+    }
+
+    pub(super) fn has(&self, path: &str) -> bool {
+        self.in_drive().contains(&path.to_owned())
+    }
+
     async fn upload(&self) {
         for (name, result) in self.fs().upload_pending(Uploads::All).await {
             assert!(result.is_ok(), "{name}: {result:?}");
@@ -135,9 +175,16 @@ impl IndexWorld {
     }
 }
 
+/// Someone else's file that is shared for editing.
+const THEIRS: Capabilities = Capabilities {
+    edit: true,
+    trash: false,
+    remove_from_my_drive: true,
+};
+
 /// With an up-to-date index, and without internet.
-async fn offline() -> IndexWorld {
-    let w = IndexWorld::with(|drive| {
+pub(super) async fn offline() -> World {
+    let w = World::with(|drive| {
         drive
             .with_folder("root", "old", "Old")
             .with_content("old", "b", "b.txt", "bee")
@@ -171,7 +218,7 @@ async fn folders_and_names_change_without_internet_and_reach_drive_later() {
     assert!(w.fs().upload_pending(Uploads::All).await.is_empty());
 
     // Also after a restart, still without internet.
-    let w = w.restart();
+    let w = w.restarted();
     assert_eq!(w.shown().await, wanted);
     assert_eq!(w.drive.queued(), 5);
 
@@ -200,7 +247,7 @@ async fn listing_all_of_drive_keeps_queued_changes() {
 
     w.set_offline(false);
     let old = SystemTime::now() - REBUILD_INTERVAL;
-    w.index().set_built(&w.account.id, old);
+    w.index.set_built(&w.account.id, old);
     assert!(w.update().await.unwrap().rebuilt);
 
     assert_eq!(w.shown().await, before);
@@ -394,7 +441,7 @@ async fn mix(seed: u64, elsewhere: bool) {
             };
             let any = (!shown.is_empty()).then(|| shown[pick(shown.len())].clone());
             let ext = |p: &str| p.rsplit_once('.').map(|(_, e)| format!(".{e}"));
-            match (pick(10), any) {
+            match (pick(12), any) {
                 (0 | 1, _) => w.mkdir(&format!("My Drive{folder}/d{step}")).await,
                 (2..=4, Some(path)) if !format!("{folder}/").starts_with(&format!("{path}/")) => {
                     let to = format!("{folder}/m{step}{}", ext(&path).unwrap_or_default());
@@ -420,11 +467,28 @@ async fn mix(seed: u64, elsewhere: bool) {
                     w.fake().lose_answers.store(lost, Ordering::Relaxed);
                     let changes = SendChanges::new(&w.tokens, &w.drive, &w.state);
                     if let Some(Ok(undone)) = changes.next(&w.account).await {
-                        assert!(elsewhere || undone.is_none(), "seed {seed}: {undone:?}");
+                        assert!(elsewhere || undone.is_empty(), "seed {seed}: {undone:?}");
                     }
                     w.fs().upload_pending(Uploads::All).await;
                 }
-                (9, _) if pick(3) == 0 => w = w.restart(),
+                (9, _) if pick(3) == 0 => w = w.restarted(),
+                (10, _) => {
+                    let inside = |f: &str| shown.iter().any(|p| p.starts_with(&format!("{f}/")));
+                    let empty = folders.iter().find(|f| !inside(f));
+                    if let Some(empty) = empty {
+                        w.rmdir(&format!("My Drive{empty}")).await;
+                    }
+                }
+                (11, _) => {
+                    if let Some(files) = w.at(".Trash-1000/files").await {
+                        let trashed = w.fs().list(files).await.unwrap();
+                        let entry = (!trashed.is_empty()).then(|| &trashed[pick(trashed.len())]);
+                        if let Some(name) = entry.map(|e| e.name.clone()) {
+                            let to = format!("{folder}/r{step}{}", ext(&name).unwrap_or_default());
+                            w.take_from_trash(&name, &format!("My Drive{to}")).await;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -470,7 +534,7 @@ async fn a_trashed_folder_takes_what_was_not_uploaded_yet_with_it() {
     let my_drive = w.dir("My Drive").await;
     let files = w.to_trash("My Drive/Trip").await;
     w.to_trash("My Drive/Docs").await;
-    let w = w.restart();
+    let w = w.restarted();
 
     w.set_offline(false);
     for _ in 0..2 {
@@ -493,7 +557,7 @@ async fn deleting_a_new_file_whose_answer_got_lost_deletes_it_in_drive_too() {
     w.fs().upload_pending(Uploads::All).await;
     w.set_offline(true);
     w.rm("My Drive/Docs/secret.txt").await;
-    let w = w.restart();
+    let w = w.restarted();
     w.set_offline(false);
     w.update().await.unwrap();
     assert!(w.at("My Drive/Docs/secret.txt").await.is_none());
@@ -505,4 +569,349 @@ async fn deleting_a_new_file_whose_answer_got_lost_deletes_it_in_drive_too() {
     w.send().await.unwrap();
 
     assert!(!w.in_drive().contains(&"/Docs/secret.txt".to_owned()));
+}
+
+// --- Defects found in reviews --------------------------------------------------
+
+#[tokio::test]
+async fn a_restored_folder_takes_new_items() {
+    for sent in [false, true] {
+        let w = offline().await;
+        w.to_trash("My Drive/Docs").await;
+        if sent {
+            w.finish().await;
+            w.set_offline(true);
+        }
+        w.take_from_trash("Docs", "My Drive/Docs").await;
+        w.mkdir("My Drive/Docs/Sub").await;
+        w.write("My Drive/Docs/Sub/new.txt", "new").await;
+
+        assert_eq!(w.finish().await, [""; 0]);
+
+        assert!(w.has("/Docs/Sub/new.txt"));
+        assert!(w.has("/Docs/a.txt"));
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_leave_a_deleted_folder_keeps_the_folder() {
+    let w = offline().await;
+    w.mkdir("My Drive/Around").await;
+    w.mv("My Drive/Docs", "My Drive/Around/Docs").await;
+    w.mv("My Drive/Around/Docs/a.txt", "My Drive/Old/a.txt")
+        .await;
+    w.to_trash("My Drive/Around").await;
+    w.fake().remove("old");
+
+    let undone = w.finish().await;
+
+    assert!(undone.contains(&"a.txt".to_owned()), "{undone:?}");
+    assert!(undone.contains(&"Around".to_owned()), "{undone:?}");
+    assert!(w.has("/Around/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn removing_an_empty_folder_keeps_what_others_put_in_it() {
+    let w = offline().await;
+    w.rm("My Drive/Old/b.txt").await;
+    w.rmdir("My Drive/Old").await;
+    w.fake()
+        .add_content("old", "theirs", "theirs.txt", "theirs");
+
+    w.finish().await;
+
+    assert!(w.has("/Old/theirs.txt"));
+    assert!(!w.has("/Old/b.txt"));
+}
+
+#[tokio::test]
+async fn removing_a_folder_and_all_in_it_keeps_what_others_edited() {
+    let w = offline().await;
+    w.rm("My Drive/Old/b.txt").await;
+    w.rmdir("My Drive/Old").await;
+    w.fake().set_content("b", "still needed");
+
+    w.finish().await;
+
+    assert!(w.has("/Old/b.txt"));
+}
+
+#[tokio::test]
+async fn any_number_of_folders_can_be_made_at_once() {
+    let w = offline().await;
+    w.set_offline(false);
+    for n in 0..1100 {
+        w.mkdir(&format!("My Drive/n{n}")).await;
+    }
+    assert_eq!(w.drive.queued(), 1100);
+}
+
+#[tokio::test]
+async fn a_file_drive_refuses_does_not_keep_folders_from_being_deleted() {
+    let w = offline().await;
+    w.write("My Drive/Docs/big.txt", "too big for this Drive")
+        .await;
+    w.to_trash("My Drive/Old").await;
+    w.set_offline(false);
+    w.update().await.unwrap();
+    w.fake().fail_uploads.store(true, Ordering::Relaxed);
+    w.fs().upload_pending(Uploads::All).await;
+
+    w.send().await.unwrap();
+
+    assert!(!w.has("/Old"));
+}
+
+#[tokio::test]
+async fn an_error_while_looking_at_an_item_changes_nothing() {
+    let w = offline().await;
+    w.mv("My Drive/Docs/a.txt", "My Drive/Old/a.txt").await;
+    w.fake().remove("old");
+    w.set_offline(false);
+    w.update().await.unwrap();
+    // The move is refused, and then looking at the item fails.
+    w.fake().fail_looks_after.store(1, Ordering::Relaxed);
+
+    assert!(w.send().await.is_err());
+    assert_eq!(w.drive.queued(), 1);
+    w.fake()
+        .fail_looks_after
+        .store(usize::MAX, Ordering::Relaxed);
+
+    assert_eq!(w.finish().await, ["a.txt"]);
+    assert!(w.has("/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn a_change_whose_end_cannot_be_saved_stays_queued() {
+    let w = offline().await;
+    w.mv("My Drive/Docs/a.txt", "My Drive/Docs/one.txt").await;
+    w.set_offline(false);
+    w.index.fail.store(true, Ordering::Relaxed);
+    assert!(w.send().await.is_err());
+    assert_eq!(w.drive.queued(), 1);
+
+    w.index.fail.store(false, Ordering::Relaxed);
+    w.finish().await;
+    assert!(w.has("/Docs/one.txt"));
+}
+
+#[tokio::test]
+async fn a_file_is_moved_out_of_a_folder_trashed_elsewhere() {
+    let w = offline().await;
+    w.mv("My Drive/Docs/a.txt", "My Drive/Old/a.txt").await;
+    w.fake().remove("docs");
+
+    assert_eq!(w.finish().await, [""; 0]);
+
+    assert!(w.has("/Old/a.txt"));
+}
+
+#[tokio::test]
+async fn nothing_is_moved_into_a_folder_just_trashed_elsewhere() {
+    let w = offline().await;
+    w.mv("My Drive/Docs/a.txt", "My Drive/Old/a.txt").await;
+    w.set_offline(false);
+    w.update().await.unwrap();
+    // The index does not know yet.
+    w.fake().remove("old");
+
+    assert_eq!(w.send().await.unwrap(), ["a.txt"]);
+
+    assert!(w.has("/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn a_file_trashed_before_there_was_an_index_can_be_restored() {
+    let w = World::new();
+    w.to_trash("My Drive/Docs/a.txt").await;
+    assert!(!w.fake().has("a"));
+    w.update().await.unwrap();
+
+    w.take_from_trash("a.txt", "My Drive/Docs/a.txt").await;
+
+    w.finish().await;
+    assert!(w.has("/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn someone_elses_file_leaves_my_drive_and_can_come_back() {
+    let w = offline().await;
+    w.fake().set_capabilities("a", THEIRS);
+    w.set_offline(false);
+    w.update().await.unwrap();
+
+    w.to_trash("My Drive/Docs/a.txt").await;
+    w.finish().await;
+    assert!(w.fake().has("a"), "not trashed for its owner");
+    assert!(!w.has("/Docs/a.txt"));
+
+    w.take_from_trash("a.txt", "My Drive/Docs/a.txt").await;
+    w.finish().await;
+    assert!(w.has("/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn someone_elses_file_leaves_my_drive_from_where_it_is_by_then() {
+    let w = offline().await;
+    w.fake().set_capabilities("a", THEIRS);
+    w.set_offline(false);
+    w.update().await.unwrap();
+    w.rm("My Drive/Docs/a.txt").await;
+    w.fake().move_to("a", "old");
+
+    w.finish().await;
+
+    assert!(w.fake().has("a"));
+    assert!(!w.has("/Old/a.txt"));
+}
+
+#[tokio::test]
+async fn someone_elses_file_deleted_right_after_an_edit_leaves_my_drive() {
+    let w = offline().await;
+    w.fake().set_capabilities("a", THEIRS);
+    w.set_offline(false);
+    w.update().await.unwrap();
+    let a = w.dir("My Drive/Docs/a.txt").await;
+    w.fs().hold(a);
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"edited").unwrap();
+    w.fs().release(a).unwrap();
+    w.to_trash("My Drive/Docs/a.txt").await;
+    w.upload().await;
+
+    assert_eq!(w.finish().await, [""; 0]);
+
+    assert!(!w.has("/Docs/a.txt"));
+    assert_eq!(w.fake().content("a").as_deref(), Some("edited"));
+}
+
+#[tokio::test]
+async fn a_file_trashed_while_it_is_open_stays_in_the_trash() {
+    for restart in [false, true] {
+        let mut w = offline().await;
+        w.set_offline(false);
+        let docs = w.dir("My Drive/Docs").await;
+        let open = w.fs().create(docs, "open.txt").await.unwrap().attr.id;
+        w.fs().hold(open);
+        w.fs().write(open, 0, b"being written").unwrap();
+        w.to_trash("My Drive/Docs/open.txt").await;
+        w.fs().sync(open).unwrap();
+        w.fs().upload_pending(Uploads::All).await;
+        if restart {
+            w = w.restarted();
+        } else {
+            w.fs().release(open).unwrap();
+        }
+
+        w.finish().await;
+
+        assert!(!w.has("/Docs/open.txt"), "restart: {restart}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_file_stays_deleted_after_a_lost_answer_and_a_restart() {
+    let w = offline().await;
+    w.set_offline(false);
+    let a = w.dir("My Drive/Docs/a.txt").await;
+    w.fs().hold(a);
+    w.fs().open_write(a, true).await.unwrap();
+    w.fs().write(a, 0, b"edited").unwrap();
+    w.fs().release(a).unwrap();
+    w.fake().lose_answers.store(1, Ordering::Relaxed);
+    w.fs().upload_pending(Uploads::All).await;
+    assert_eq!(w.fake().content("a").as_deref(), Some("edited"));
+    w.rm("My Drive/Docs/a.txt").await;
+    let w = w.restarted();
+
+    w.finish().await;
+
+    assert!(!w.has("/Docs/a.txt"));
+}
+
+#[tokio::test]
+async fn an_item_in_two_folders_is_taken_out_of_the_one_it_was_moved_from() {
+    let w = offline().await;
+    w.set_offline(false);
+    w.fake().also_in("a", "old");
+    w.fake().add_item("root", "new", "New", ItemKind::Folder);
+    w.update().await.unwrap();
+    w.mv("My Drive/Old/a.txt", "My Drive/New/a.txt").await;
+
+    w.finish().await;
+
+    assert!(w.has("/Docs/a.txt"));
+    assert!(w.has("/New/a.txt"));
+    assert!(!w.has("/Old/a.txt"));
+}
+
+/// Neither may hold the lock the other waits for.
+#[tokio::test]
+async fn uploading_and_rebuilding_do_not_block_each_other() {
+    let w: &'static World = Box::leak(Box::new(offline().await));
+    w.set_offline(false);
+    let (done, both) = std::sync::mpsc::channel();
+    let run = |work: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>| {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(work);
+            done.send(()).unwrap();
+        });
+    };
+    run(Box::pin(async {
+        for _ in 0..300 {
+            let old = SystemTime::now() - REBUILD_INTERVAL;
+            w.index.set_built(&w.account.id, old);
+            w.update().await.unwrap();
+        }
+    }));
+    run(Box::pin(async {
+        for n in 0..300 {
+            w.mkdir(&format!("My Drive/d{n}")).await;
+            w.write(&format!("My Drive/d{n}/f.txt"), "f").await;
+            w.fs().upload_pending(Uploads::All).await;
+            w.send().await.unwrap();
+        }
+    }));
+    for _ in 0..2 {
+        both.recv_timeout(Duration::from_secs(60)).expect("stuck");
+    }
+}
+
+/// Drive says for some seconds more that it is in the trash.
+#[tokio::test]
+async fn what_is_in_a_folder_just_restored_can_be_changed() {
+    let w = offline().await;
+    w.set_offline(false);
+    let token = w.tokens.access_token(&w.account).await.unwrap();
+    w.fake().remove("docs");
+    let docs = DriveItemId::new("docs");
+    w.fake().restore(&token, &docs).await.unwrap();
+
+    w.mv("My Drive/Docs/a.txt", "My Drive/Docs/b.txt").await;
+
+    assert_eq!(w.finish().await, [""; 0]);
+    assert!(w.has("/Docs/b.txt"));
+}
+
+#[tokio::test]
+async fn it_shows_whether_anything_in_the_index_changed() {
+    let w = offline().await;
+    w.set_offline(false);
+    w.update().await.unwrap();
+    let mut before = w.drive.changes();
+    let mut changed = || std::mem::replace(&mut before, w.drive.changes()) != before;
+
+    w.update().await.unwrap();
+    assert!(!changed(), "nothing happened");
+
+    w.fake().rename("a", "elsewhere.txt");
+    w.update().await.unwrap();
+    assert!(changed());
+
+    w.mv("My Drive/Docs/elsewhere.txt", "My Drive/Docs/here.txt")
+        .await;
+    assert!(changed());
 }

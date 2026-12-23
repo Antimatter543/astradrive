@@ -315,23 +315,27 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
     /// The status of a file, for file managers: `getfattr -n <name>`. Not
     /// listed (`listxattr`), so copying a file elsewhere does not copy it.
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let Some(attribute) = name.to_str().and_then(|n| n.strip_prefix(XATTR_PREFIX)) else {
+        let name = name.to_str().and_then(|n| n.strip_prefix(XATTR_PREFIX));
+        let Some(name) = name.map(str::to_owned) else {
             return reply.error(Errno::NO_XATTR);
         };
-        let value = self.backend.status(ino.0).and_then(|s| match attribute {
-            "state" => Some(s.state.as_str().to_owned()),
-            "pinned" => Some(s.pinned.as_str().to_owned()),
-            "id" => s.id.map(|id| id.to_string()),
-            _ => None,
+        // Looks on disk for how much of the file is there.
+        self.spawn(|backend, _| async move {
+            let value = backend.status(ino.0).and_then(|s| match name.as_str() {
+                "state" => Some(s.state.as_str().to_owned()),
+                "pinned" => Some(s.pinned.as_str().to_owned()),
+                "id" => s.id.map(|id| id.to_string()),
+                _ => None,
+            });
+            let Some(value) = value else {
+                return reply.error(Errno::NO_XATTR);
+            };
+            match u32::try_from(value.len()) {
+                Ok(len) if size == 0 => reply.size(len),
+                Ok(len) if len <= size => reply.data(value.as_bytes()),
+                _ => reply.error(Errno::ERANGE),
+            }
         });
-        let Some(value) = value else {
-            return reply.error(Errno::NO_XATTR);
-        };
-        match u32::try_from(value.len()) {
-            Ok(len) if size == 0 => reply.size(len),
-            Ok(len) if len <= size => reply.data(value.as_bytes()),
-            _ => reply.error(Errno::ERANGE),
-        }
     }
 
     fn fsync(

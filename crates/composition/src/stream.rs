@@ -1,14 +1,15 @@
 //! Streaming mounts: an account's whole Drive as a folder, read on demand and
 //! written through a staging area.
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use astradrive_adapter_cache::DiskBlockCache;
 use astradrive_adapter_fuse::{Mount, StreamBackend};
 use astradrive_adapter_localfs::DiskStaging;
-use astradrive_adapter_sqlite::SqliteDriveIndex;
+use astradrive_application::AppError;
 use astradrive_application::ports::{PortError, StagingArea};
 use astradrive_application::streaming::{
     Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, SendChanges, StreamConfig, StreamError,
@@ -29,6 +30,8 @@ const UPLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const LISTING_WORKERS: usize = 4;
 /// Changes sent at once: Google slows down those who make many.
 const CHANGE_WORKERS: usize = 6;
+/// Small files uploaded at once.
+const UPLOAD_WORKERS: usize = 6;
 
 /// Something a mount did that is worth telling, already translated.
 #[derive(Debug, Clone)]
@@ -71,7 +74,7 @@ pub enum StreamEvent {
 
 pub type EventSink = Box<dyn Fn(StreamEvent) + Send + Sync>;
 
-type Drive = IndexedDrive<crate::GoogleDrive, SqliteDriveIndex>;
+type Drive = IndexedDrive<crate::GoogleDrive>;
 
 /// How a mount is doing.
 #[derive(Debug, Clone, Default)]
@@ -87,19 +90,19 @@ struct AccountStream {
     services: Arc<Services>,
     /// Drive as this mount sees it: listed from the index once it is built.
     drive: Drive,
-    cache: Arc<DiskBlockCache>,
     staging: Arc<DiskStaging>,
     account: Account,
     state: StreamState,
     quota: Mutex<Option<(Instant, StorageQuota)>>,
     events: EventSink,
     i18n: Localizer,
-    /// Offline items whose folders were listed in this mount already.
-    preloaded: Mutex<std::collections::HashSet<astradrive_domain::DriveItemId>>,
+    conflict_label: Box<dyn Fn() -> String + Send + Sync>,
     /// Wakes the task listing folders in the background.
     refresh: tokio::sync::Notify,
     /// Wake the tasks uploading what was written: small files, and large ones.
     uploads: [tokio::sync::Notify; 2],
+    /// Whether that waits for a connection, as was logged.
+    uploads_wait: AtomicBool,
     /// Wakes the task sending changes to folders and names.
     changes: tokio::sync::Notify,
     /// Wakes the task checking Drive for changes.
@@ -111,10 +114,7 @@ type Fs<'a> = StreamingDrive<
     'a,
     crate::GoogleAuthenticator,
     crate::KeyringCredentialStore,
-    Drive,
-    DiskBlockCache,
-    crate::TomlSettingsRepository,
-    DiskStaging,
+    crate::GoogleDrive,
 >;
 
 impl AccountStream {
@@ -122,12 +122,12 @@ impl AccountStream {
         StreamingDrive::new(
             &self.services.tokens,
             &self.drive,
-            &*self.cache,
+            &*self.services.cache,
             &self.services.local.settings,
             &*self.staging,
             &self.state,
             &self.account,
-            crate::conflict_label(&self.i18n),
+            &self.conflict_label,
         )
     }
 
@@ -258,7 +258,7 @@ impl AccountStream {
         // waiting for their folder.
         self.changes.notify_one();
         self.wake_uploads();
-        if let Some(undone) = undone {
+        for undone in undone {
             (self.events)(StreamEvent::ChangeUndone {
                 account: self.account.email.to_string(),
                 name: undone.name,
@@ -268,32 +268,54 @@ impl AccountStream {
         Some(true)
     }
 
-    /// Uploads what is ready. Being offline is no problem to tell the user
-    /// about each time: only logged, once until an upload works again.
-    async fn upload_pending(&self, which: Uploads, waiting: &mut bool) {
-        for (name, result) in self.fs().upload_pending(which).await {
-            match result {
-                Ok(outcome) => {
-                    *waiting = false;
-                    // The folder it is in may be waiting to be trashed.
-                    self.changes.notify_one();
-                    self.log_outcome(name, outcome);
-                }
-                Err(e) if e.is_unreachable() => {
-                    if !std::mem::replace(waiting, true) {
-                        (self.events)(StreamEvent::Log(format!(
-                            "{}: {}",
-                            self.account.email,
-                            self.i18n.tr("stream-waiting")
-                        )));
+    /// Uploads what is ready, small files side by side: Google takes over a
+    /// second for each, however small.
+    async fn upload_pending(self: &Arc<Self>, which: Uploads) {
+        let ready = self.fs().ready_uploads(which);
+        let workers = match which {
+            Uploads::Large => 1,
+            _ => UPLOAD_WORKERS.min(ready.len()),
+        };
+        let ready = Arc::new(Mutex::new(VecDeque::from(ready)));
+        let mut running = tokio::task::JoinSet::new();
+        for _ in 0..workers {
+            let (stream, ready) = (self.clone(), ready.clone());
+            running.spawn(async move {
+                let next = || ready.lock().ok()?.pop_front();
+                while let Some(file) = next() {
+                    if let Some(result) = stream.fs().upload_ready(&file).await {
+                        stream.uploaded(file.name, result);
                     }
                 }
-                Err(e) => (self.events)(StreamEvent::UploadFailed {
-                    account: self.account.email.to_string(),
-                    name,
-                    message: self.i18n.app_error(&e),
-                }),
+            });
+        }
+        while running.join_next().await.is_some() {}
+    }
+
+    /// Being offline is no problem to tell the user about each time: only
+    /// logged, once until an upload works again.
+    fn uploaded(&self, name: String, result: Result<UploadOutcome, AppError>) {
+        match result {
+            Ok(outcome) => {
+                self.uploads_wait.store(false, Ordering::Relaxed);
+                // The folder it is in may be waiting to be trashed.
+                self.changes.notify_one();
+                self.log_outcome(name, outcome);
             }
+            Err(e) if e.is_unreachable() => {
+                if !self.uploads_wait.swap(true, Ordering::Relaxed) {
+                    (self.events)(StreamEvent::Log(format!(
+                        "{}: {}",
+                        self.account.email,
+                        self.i18n.tr("stream-waiting")
+                    )));
+                }
+            }
+            Err(e) => (self.events)(StreamEvent::UploadFailed {
+                account: self.account.email.to_string(),
+                name,
+                message: self.i18n.app_error(&e),
+            }),
         }
     }
 }
@@ -418,15 +440,6 @@ impl StreamBackend for AccountStream {
     }
 }
 
-/// Opens the block cache in the XDG cache directory, shared by all accounts.
-pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, String> {
-    let dir =
-        astradrive_adapter_config::cache_dir().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
-    DiskBlockCache::open(dir.join("blocks"), limit)
-        .map(Arc::new)
-        .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
-}
-
 /// A mounted account; dropping it stops retrying uploads and unmounts.
 pub struct StreamMount {
     _mount: Mount,
@@ -437,34 +450,7 @@ pub struct StreamMount {
     stream: Arc<AccountStream>,
 }
 
-/// Lists offline folders in a mount ahead of time, so they can be browsed
-/// without internet.
-#[derive(Clone)]
-pub struct Preloader(Arc<AccountStream>);
-
-impl Preloader {
-    /// Each item once per mount; failures are retried on the next call.
-    pub async fn preload(&self, ids: &[astradrive_domain::DriveItemId]) {
-        for id in ids {
-            let done = self.0.preloaded.lock().is_ok_and(|p| p.contains(id));
-            if done {
-                continue;
-            }
-            if self.0.fs().preload(id).await.is_ok()
-                && let Ok(mut preloaded) = self.0.preloaded.lock()
-            {
-                preloaded.insert(id.clone());
-            }
-        }
-        self.0.wake_refresh();
-    }
-}
-
 impl StreamMount {
-    pub fn preloader(&self) -> Preloader {
-        Preloader(self.stream.clone())
-    }
-
     /// Checks Drive for changes, and uploads what waits, without waiting for
     /// the next round.
     pub fn check_now(&self) {
@@ -482,6 +468,11 @@ impl StreamMount {
             .health
             .lock()
             .map_or_else(|_| Health::default(), |h| h.clone())
+    }
+
+    /// Differs once what is in this Drive did, as far as is known here.
+    pub fn index_changes(&self) -> u64 {
+        self.stream.drive.changes()
     }
 
     /// Whether a program has a file open for writing.
@@ -512,7 +503,6 @@ impl Drop for StreamMount {
 /// before a restart) is shown again and uploaded.
 pub fn mount(
     services: Arc<Services>,
-    cache: Arc<DiskBlockCache>,
     account: Account,
     mountpoint: &Path,
     i18n: Localizer,
@@ -530,16 +520,19 @@ pub fn mount(
     let stream = Arc::new(AccountStream {
         drive,
         services,
-        cache,
         staging: Arc::new(staging),
         account,
         state: StreamState::new(StreamConfig::default()),
         quota: Mutex::default(),
         events,
         i18n: i18n.clone(),
-        preloaded: Mutex::default(),
+        conflict_label: {
+            let i18n = i18n.clone();
+            Box::new(move || crate::conflict_label(&i18n))
+        },
         refresh: tokio::sync::Notify::new(),
         uploads: Default::default(),
+        uploads_wait: AtomicBool::new(false),
         changes: tokio::sync::Notify::new(),
         check: tokio::sync::Notify::new(),
         health: Mutex::default(),
@@ -568,9 +561,8 @@ pub fn mount(
     let uploads = [(0, Uploads::Small), (1, Uploads::Large)].map(|(task, which)| {
         let stream = stream.clone();
         tokio::spawn(async move {
-            let mut waiting = false;
             loop {
-                stream.upload_pending(which, &mut waiting).await;
+                stream.upload_pending(which).await;
                 // Whichever comes first: a file closed, or the periodic check.
                 let woken = stream.uploads[task].notified();
                 let _ = tokio::time::timeout(UPLOAD_CHECK_INTERVAL, woken).await;
@@ -581,7 +573,7 @@ pub fn mount(
     let index = tokio::spawn(async move {
         loop {
             indexing.update_index().await;
-            let interval = indexing.services.local.get_settings().execute().map_or(
+            let interval = indexing.services.local.load_settings().map_or(
                 astradrive_domain::Settings::DEFAULT_POLL_INTERVAL_SECS,
                 |s| s.poll_interval_secs,
             );

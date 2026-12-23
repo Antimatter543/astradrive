@@ -13,7 +13,7 @@ use astradrive_domain::Account;
 use astradrive_i18n::Localizer;
 use gtk::{gio, glib};
 
-use crate::ctx::{Ctx, keep_alive, navigation_page, open_cache, spawn, wake_host};
+use crate::ctx::{Ctx, keep_alive, navigation_page, spawn, wake_host};
 use crate::{offline_page, preferences, trash_page};
 
 /// How often, at most, the cards' offline line is brought up to date.
@@ -284,7 +284,7 @@ impl HomePage {
     }
 
     fn refresh(self: &Rc<Self>) {
-        let list = match self.ctx.services.local.list_accounts().execute() {
+        let list = match self.ctx.services.local.list_accounts() {
             Ok(list) => list,
             Err(e) => {
                 self.error
@@ -471,7 +471,7 @@ impl HomePage {
     }
 
     fn account_dir(&self, account: &Account) -> Option<PathBuf> {
-        let settings = self.ctx.services.local.get_settings().execute().ok()?;
+        let settings = self.ctx.services.local.load_settings().ok()?;
         Some(settings.account_dir(account))
     }
 
@@ -524,9 +524,8 @@ impl HomePage {
         let card = Rc::downgrade(card);
         spawn(
             async move {
-                let cache = open_cache(&services, &i18n)?;
                 let items = services
-                    .offline(&cache)
+                    .offline()
                     .status(&account)
                     .await
                     .map_err(|e| i18n.app_error(&e))?;
@@ -601,7 +600,7 @@ impl HomePage {
                             .toast(&i18n.tr_args("account-added", [("email", email.into())]));
                         // The Drive is there from now on, unless turned off in
                         // Preferences: adding another account leaves that be.
-                        let accounts = page.ctx.services.local.list_accounts().execute();
+                        let accounts = page.ctx.services.local.list_accounts();
                         if accounts.is_ok_and(|accounts| accounts.len() == 1)
                             && let Err(e) = crate::autostart::set_enabled(true)
                         {

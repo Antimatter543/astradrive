@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use md5::{Digest, Md5};
 
-use astradrive_domain::local_name::{assign_names_keeping, local_name};
+use astradrive_domain::local_name::{assign_names, local_name};
 use astradrive_domain::{
     Account, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, ItemKind,
 };
@@ -58,32 +58,29 @@ impl OfflineItem {
     }
 }
 
-pub struct Offline<'a, A, C, D, K, S, I> {
+pub struct Offline<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
-    cache: &'a K,
-    settings: &'a S,
+    cache: &'a dyn BlockCache,
+    settings: &'a dyn SettingsRepository,
     /// Where mounts record the names they keep for same-name siblings.
-    index: &'a I,
+    index: &'a dyn DriveIndex,
     /// Must be the streaming block size, so both use the same cached blocks.
     block_size: u64,
 }
 
-impl<'a, A, C, D, K, S, I> Offline<'a, A, C, D, K, S, I>
+impl<'a, A, C, D> Offline<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    I: DriveIndex,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
         drive: &'a D,
-        cache: &'a K,
-        settings: &'a S,
-        index: &'a I,
+        cache: &'a dyn BlockCache,
+        settings: &'a dyn SettingsRepository,
+        index: &'a dyn DriveIndex,
         block_size: u64,
     ) -> Self {
         Self {
@@ -147,7 +144,7 @@ where
     }
 
     /// Downloads the blocks of `files` that are not cached yet. Returns the
-    /// bytes downloaded.
+    /// bytes downloaded. An error if a file is not what it was when listed.
     pub async fn download(
         &self,
         account: &Account,
@@ -185,7 +182,7 @@ where
                 let expected = (file.size - index * self.block_size).min(count * self.block_size);
                 if data.len() as u64 != expected {
                     // Changed meanwhile; the next round fetches the new version.
-                    break;
+                    return Err(changed_meanwhile());
                 }
                 let block = usize::try_from(self.block_size).unwrap_or(usize::MAX);
                 for (n, chunk) in data.chunks(block).enumerate() {
@@ -199,6 +196,7 @@ where
             let complete = index >= blocks && downloaded > before;
             if complete && is_md5(&file.version) && !self.is_whole(file) {
                 self.cache.forget(&file.id, &file.version);
+                return Err(changed_meanwhile());
             }
         }
         Ok(downloaded)
@@ -259,7 +257,8 @@ where
     fn is_whole(&self, file: &OfflineFile) -> bool {
         let mut hash = Md5::new();
         for index in 0..file.size.div_ceil(self.block_size) {
-            match self.cache.get(&self.key(file, index)) {
+            let len = self.block_len(file, index);
+            match self.cache.read(&self.key(file, index), len, 0..len) {
                 Ok(Some(block)) => hash.update(&block),
                 _ => return false,
             }
@@ -395,8 +394,8 @@ where
             }));
         }
         let token = self.tokens.access_token(account).await?;
-        match self.drive.item(&token, id).await {
-            Ok(item) => Ok(Some(item)),
+        match self.drive.look(&token, id).await {
+            Ok((item, _)) => Ok(Some(item)),
             // Not deleted: nothing is known without a connection.
             Err(e) if e.is_unreachable() => Err(AppError::Drive(e)),
             Err(_) => Ok(None),
@@ -439,7 +438,7 @@ where
                 .index
                 .local_names(&account.id, &DriveItemId::new(SHARED_DRIVES_NAMES))
                 .map_err(AppError::Storage)?;
-            let names = assign_names_keeping(shared.iter().map(|(id, n)| (id, n.clone())), |id| {
+            let names = assign_names(shared.iter().map(|(id, n)| (id, n.clone())), |id| {
                 recorded.get(id).cloned()
             });
             names.into_iter().find(|(_, n)| n == name).map(|(id, _)| id)
@@ -465,7 +464,7 @@ where
                 .index
                 .local_names(&account.id, &current.id)
                 .map_err(AppError::Storage)?;
-            let names = assign_names_keeping(
+            let names = assign_names(
                 shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))),
                 |id| recorded.get(id).cloned(),
             );
@@ -483,11 +482,18 @@ where
     }
 }
 
+fn changed_meanwhile() -> AppError {
+    AppError::Drive(PortError::new("the file changed in Drive meanwhile"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 
+    use std::sync::Arc;
+
     use super::*;
+    use crate::streaming::IndexedDrive;
     use crate::use_cases::fakes::{
         FakeAuth, FakeDrive, InMemoryBlocks, InMemoryCredentials, InMemoryIndex, InMemorySettings,
         account,
@@ -496,50 +502,42 @@ mod tests {
     struct World {
         ana: Account,
         tokens: TokenProvider<FakeAuth, InMemoryCredentials>,
-        drive: FakeDrive,
+        drive: IndexedDrive<FakeDrive>,
         cache: InMemoryBlocks,
         settings: InMemorySettings,
-        index: InMemoryIndex,
+        index: Arc<InMemoryIndex>,
     }
 
     fn world() -> World {
         let ana = account("1", "ana@x.com");
+        let drive = FakeDrive::new(ana.clone())
+            .with_folder("root", "docs", "Docs")
+            .with_content("docs", "a", "a.txt", "0123456789abcdefghij")
+            .with_folder("docs", "sub", "Sub")
+            .with_content("sub", "b", "b.txt", "beta")
+            .with_content("root", "c", "c.txt", "gamma");
+        let index: Arc<InMemoryIndex> = Arc::default();
         World {
             tokens: TokenProvider::new(
                 FakeAuth::default(),
                 InMemoryCredentials::with_token("1", FakeAuth::REFRESH_TOKEN),
             ),
-            drive: FakeDrive::new(ana.clone())
-                .with_folder("root", "docs", "Docs")
-                .with_content("docs", "a", "a.txt", "0123456789abcdefghij")
-                .with_folder("docs", "sub", "Sub")
-                .with_content("sub", "b", "b.txt", "beta")
-                .with_content("root", "c", "c.txt", "gamma"),
+            drive: IndexedDrive::new(drive, index.clone(), ana.id.clone()).unwrap(),
             ana,
             cache: InMemoryBlocks::default(),
             settings: InMemorySettings::default(),
-            index: InMemoryIndex::default(),
+            index,
         }
     }
 
     impl World {
-        fn offline(
-            &self,
-        ) -> Offline<
-            '_,
-            FakeAuth,
-            InMemoryCredentials,
-            FakeDrive,
-            InMemoryBlocks,
-            InMemorySettings,
-            InMemoryIndex,
-        > {
+        fn offline(&self) -> Offline<'_, FakeAuth, InMemoryCredentials, FakeDrive> {
             Offline::new(
                 &self.tokens,
-                &self.drive,
+                &*self.drive,
                 &self.cache,
                 &self.settings,
-                &self.index,
+                &*self.index,
                 8,
             )
         }
@@ -689,7 +687,7 @@ mod tests {
             &staging,
             &state,
             &w.ana,
-            String::new(),
+            &String::new,
         );
         let mut dir = ROOT;
         for name in ["My Drive", "Docs", "a.txt"] {
@@ -726,7 +724,7 @@ mod tests {
             &staging,
             &state,
             &w.ana,
-            String::new(),
+            &String::new,
         );
         let c = fs
             .lookup(

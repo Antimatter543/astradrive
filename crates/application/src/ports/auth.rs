@@ -8,8 +8,7 @@ use super::PortError;
 #[derive(Clone, PartialEq, Eq)]
 pub struct RefreshToken(String);
 
-/// Short-lived OAuth token sent with each API request. An empty one stands for
-/// none: see `DriveService::queues_changes`.
+/// Short-lived OAuth token sent with each API request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AccessToken(String);
 

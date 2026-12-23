@@ -6,7 +6,7 @@
 //! to a staging area first and are uploaded when the file is closed.
 //!
 //! Same-name siblings are numbered (`report (2).txt`), and each keeps the
-//! name it is shown under while that name still fits (`assign_names_keeping`),
+//! name it is shown under while that name still fits (`assign_names`),
 //! so siblings joining or leaving never give a path to another file: a
 //! program saving by path would otherwise write into that other file. The
 //! names numbering alone would not tell are recorded in the index
@@ -24,12 +24,10 @@ mod write;
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use astradrive_domain::local_name::{
-    assign_names_keeping, google_doc_shortcut, is_ignored, local_name,
-};
+use astradrive_domain::local_name::{assign_names, google_doc_shortcut, is_ignored, local_name};
 use astradrive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
 use md5::{Digest, Md5};
 
@@ -42,7 +40,7 @@ use crate::{AppError, TokenProvider};
 pub use index::{IndexUpdate, IndexedDrive, REBUILD_INTERVAL, UpdateIndex};
 pub use queue::{SendChanges, Undone};
 pub use status::{FileState, FileStatus, Pinned};
-pub use upload::{UploadOutcome, Uploads};
+pub use upload::{ReadyUpload, UploadOutcome, Uploads};
 
 /// Files written here that are not in Drive yet.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -238,6 +236,14 @@ impl Staging {
         }
     }
 
+    /// The folder a new file goes to, or the edited file itself.
+    fn place(&self) -> &DriveItemId {
+        match &self.file.target {
+            StagedTarget::New { parent, .. } => parent,
+            StagedTarget::Existing { id, .. } => id,
+        }
+    }
+
     /// Counts a change. Before it is made: an upload ending just then must
     /// not take the content for uploaded.
     fn touch(&mut self) {
@@ -255,8 +261,10 @@ impl Staging {
 struct Table {
     nodes: HashMap<NodeId, Node>,
     /// (parent, what the child is) → node, so a node keeps its id when its
-    /// folder is listed again, even if it was renamed.
+    /// folder is listed again, even if it was renamed. See `place`.
     by_key: HashMap<(NodeId, String), NodeId>,
+    /// The other way round.
+    places: HashMap<NodeId, (NodeId, String)>,
     /// The name each node was last shown under, which it keeps while it
     /// still fits (also once its folder's listing is forgotten).
     shown: HashMap<NodeId, String>,
@@ -294,12 +302,28 @@ struct Table {
 #[derive(Debug, Clone)]
 struct Listing {
     at: Instant,
-    children: Vec<(String, NodeId)>,
+    /// By name.
+    children: Arc<[(String, NodeId)]>,
     /// Whether its subfolders were queued to be listed ahead.
     expanded: bool,
 }
 
 impl Table {
+    /// The [`place`](Staging::place) of each file that is not uploaded yet,
+    /// without those Drive refused: when it takes them is not known.
+    /// And whether any is being uploaded, or may already be in Drive, where it
+    /// was when that began.
+    fn on_their_way(&self) -> (Vec<DriveItemId>, bool) {
+        let staged = self.staged.values();
+        let expected = staged.filter(|s| s.dirty() && !s.failed && !is_ignored(&s.file.name));
+        let (mut places, mut begun) = (Vec::new(), !self.uploading.is_empty());
+        for staging in expected {
+            places.push(staging.place().clone());
+            begun |= matches!(staging.file.target, StagedTarget::New { id: Some(_), .. });
+        }
+        (places, begun)
+    }
+
     fn attr(&self, id: NodeId) -> Option<NodeAttr> {
         let node = self.nodes.get(&id)?;
         let private = matches!(node.content, Content::Local(_));
@@ -345,8 +369,35 @@ impl Table {
         }
         let id = self.next;
         self.next += 1;
-        self.by_key.insert((dir, key), id);
+        self.place(id, dir, key);
         id
+    }
+
+    /// Makes `node` the child `key` of `dir`, and of no other folder.
+    fn place(&mut self, node: NodeId, dir: NodeId, key: String) {
+        self.unplace(node);
+        if let Some(other) = self.by_key.insert((dir, key.clone()), node) {
+            self.places.remove(&other);
+        }
+        self.places.insert(node, (dir, key));
+    }
+
+    fn unplace(&mut self, node: NodeId) {
+        if let Some(place) = self.places.remove(&node) {
+            self.by_key.remove(&place);
+        }
+    }
+
+    /// The folder `node` is in, if any.
+    fn dir_of(&self, node: NodeId) -> Option<NodeId> {
+        self.places.get(&node).map(|(dir, _)| *dir)
+    }
+
+    /// Lets the folder `node` is in be listed again.
+    fn invalidate_around(&mut self, node: NodeId) {
+        if let Some(dir) = self.dir_of(node) {
+            self.invalidate(dir);
+        }
     }
 
     /// The nodes showing a staged file, if it was listed.
@@ -355,15 +406,6 @@ impl Table {
             .iter()
             .filter(|(_, node)| matches!(&node.content, Content::Staged(k) if k == key))
             .map(|(id, _)| *id)
-            .collect()
-    }
-
-    /// The folders `node` was listed in.
-    fn dirs_of(&self, node: NodeId) -> Vec<NodeId> {
-        self.by_key
-            .iter()
-            .filter(|(_, n)| **n == node)
-            .map(|((dir, _), _)| *dir)
             .collect()
     }
 
@@ -391,9 +433,8 @@ impl Table {
         }
         for node in self.nodes_of_staged(key) {
             self.shown.remove(&node);
-            for dir in self.dirs_of(node) {
-                self.by_key.remove(&(dir, old.clone()));
-                self.by_key.insert((dir, new.clone()), node);
+            if let Some(dir) = self.dir_of(node) {
+                self.place(node, dir, new.clone());
                 self.invalidate(dir);
             }
         }
@@ -401,9 +442,8 @@ impl Table {
 
     /// Whether a program has this staged file open for writing.
     fn is_open(&self, key: &str) -> bool {
-        self.nodes_of_staged(key)
-            .iter()
-            .any(|node| self.writers.contains_key(node))
+        let mut open = self.writers.keys().filter_map(|node| self.nodes.get(node));
+        open.any(|node| matches!(&node.content, Content::Staged(k) if k == key))
     }
 
     /// Forgets a folder listing, so the next request asks Drive again.
@@ -434,7 +474,7 @@ impl Table {
     /// A folder's listing, even if stale (then queued to be refreshed). The
     /// first time it is shown, its subfolders not listed yet are queued, so
     /// they open at once.
-    fn shown_listing(&mut self, dir: NodeId, ttl: Duration) -> Option<Vec<(String, NodeId)>> {
+    fn shown_listing(&mut self, dir: NodeId, ttl: Duration) -> Option<Arc<[(String, NodeId)]>> {
         let listing = self.listings.get_mut(&dir)?;
         let stale = listing.at.elapsed() >= ttl;
         let expand = !std::mem::replace(&mut listing.expanded, true);
@@ -443,7 +483,7 @@ impl Table {
             self.queue_refresh(dir, true);
         }
         if expand {
-            for (_, id) in &children {
+            for (_, id) in children.iter() {
                 let folder = self.nodes.get(id).is_some_and(|n| {
                     matches!(n.content, Content::Folder(_) | Content::SharedDrives)
                 });
@@ -528,17 +568,13 @@ impl StreamState {
         waiting
     }
 
-    /// Where files are that are not uploaded yet: the folders new ones go to,
-    /// and the edited ones themselves.
-    fn unsent(&self) -> Vec<DriveItemId> {
+    /// The [`place`](Staging::place) of each file that is not uploaded yet.
+    fn unsent(&self) -> HashSet<DriveItemId> {
         let table = self.table();
         let staged = table.staged.values();
         staged
             .filter(|s| s.dirty() && !is_ignored(&s.file.name))
-            .map(|s| match &s.file.target {
-                StagedTarget::New { parent, .. } => parent.clone(),
-                StagedTarget::Existing { id, .. } => id.clone(),
-            })
+            .map(|s| s.place().clone())
             .collect()
     }
 
@@ -567,37 +603,34 @@ impl StreamState {
 }
 
 /// One request against a mounted account.
-pub struct StreamingDrive<'a, A, C, D, K, S, G> {
+pub struct StreamingDrive<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
-    drive: &'a D,
-    cache: &'a K,
-    settings: &'a S,
-    staging: &'a G,
+    drive: &'a IndexedDrive<D>,
+    cache: &'a dyn BlockCache,
+    settings: &'a dyn SettingsRepository,
+    staging: &'a dyn StagingArea,
     state: &'a StreamState,
     account: &'a Account,
-    /// Inserted in the names of conflict copies.
-    conflict_label: String,
+    /// Gives what is inserted in the names of conflict copies.
+    conflict_label: &'a (dyn Fn() -> String + Sync),
 }
 
-impl<'a, A, C, D, K, S, G> StreamingDrive<'a, A, C, D, K, S, G>
+impl<'a, A, C, D> StreamingDrive<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    G: StagingArea,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
-        drive: &'a D,
-        cache: &'a K,
-        settings: &'a S,
-        staging: &'a G,
+        drive: &'a IndexedDrive<D>,
+        cache: &'a dyn BlockCache,
+        settings: &'a dyn SettingsRepository,
+        staging: &'a dyn StagingArea,
         state: &'a StreamState,
         account: &'a Account,
-        conflict_label: String,
+        conflict_label: &'a (dyn Fn() -> String + Sync),
     ) -> Self {
         Self {
             tokens,
@@ -617,117 +650,65 @@ where
     }
 
     pub async fn list(&self, dir: NodeId) -> Result<Vec<Entry>, StreamError> {
-        let local_dir = matches!(self.state.table().content(dir), Some(Content::Local(_)));
-        let children = if local_dir {
-            Vec::new()
-        } else {
-            let ttl = self.state.config.listing_ttl;
-            let shown = self.state.table().shown_listing(dir, ttl);
-            match shown {
-                Some(children) => children,
-                None => {
-                    let fetched = self.fetch_children(dir).await?;
-                    let (children, record) = {
-                        let mut table = self.state.table();
-                        let record = self.store_listing(&mut table, dir, fetched);
-                        (table.shown_listing(dir, ttl).unwrap_or_default(), record)
-                    };
-                    self.record_names(record);
-                    children
-                }
-            }
-        };
+        let children = self.children(dir).await?;
         let table = self.state.table();
-        let local = table.local_children.get(&dir).cloned().unwrap_or_default();
-        Ok(children
-            .into_iter()
-            .chain(local)
-            .filter_map(|(name, id)| {
-                Some(Entry {
-                    name,
-                    attr: table.attr(id)?,
-                })
+        let local = table.local_children.get(&dir).into_iter().flatten();
+        let entry = |(name, id): &(String, NodeId)| {
+            Some(Entry {
+                name: name.clone(),
+                attr: table.attr(*id)?,
             })
-            .collect())
-    }
-
-    /// Lists every folder from the account folder down to the item `target`,
-    /// and every folder inside it, so all of it can be browsed offline.
-    pub async fn preload(&self, target: &DriveItemId) -> Result<(), StreamError> {
-        let token = self.tokens.access_token(self.account).await?;
-        // The chain of folders from the drive's root down to `target`.
-        let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
-        // For a file, the folder holding it.
-        let item = self
-            .drive
-            .item(&token, target)
-            .await
-            .map_err(AppError::Drive)?;
-        let target = match item.kind {
-            ItemKind::Folder => item.id,
-            _ => item.parents.first().cloned().ok_or(StreamError::NotFound)?,
         };
-        let mut chain = vec![target];
-        loop {
-            let top = chain.last().expect("never empty").clone();
-            if drives.iter().any(|d| d.root == top) {
-                break;
-            }
-            let item = self
-                .drive
-                .item(&token, &top)
-                .await
-                .map_err(AppError::Drive)?;
-            match item.parents.first() {
-                Some(parent) if chain.len() < 256 => chain.push(parent.clone()),
-                _ => return Err(StreamError::NotFound),
-            }
-        }
-        chain.reverse();
-        // Walk down from the account folder, through "Shared drives" if needed.
-        let mut node = ROOT;
-        let shared = drives
-            .iter()
-            .any(|d| d.root == chain[0] && matches!(d.kind, DriveKind::Shared { .. }));
-        if shared {
-            node = self
-                .child(node, |c| matches!(c, Content::SharedDrives))
-                .await?;
-        }
-        for id in &chain {
-            node = self
-                .child(node, |c| matches!(c, Content::Folder(f) if f == id))
-                .await?;
-        }
-        // Then everything inside.
-        let mut pending = vec![node];
-        while let Some(dir) = pending.pop() {
-            for entry in self.list(dir).await? {
-                if entry.attr.kind == NodeKind::Dir {
-                    pending.push(entry.attr.id);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The child of `dir` whose content matches.
-    async fn child(
-        &self,
-        dir: NodeId,
-        matches: impl Fn(&Content) -> bool,
-    ) -> Result<NodeId, StreamError> {
-        let entries = self.list(dir).await?;
-        let table = self.state.table();
-        entries
-            .iter()
-            .map(|e| e.attr.id)
-            .find(|id| table.nodes.get(id).is_some_and(|n| matches(&n.content)))
-            .ok_or(StreamError::NotFound)
+        Ok(children.iter().chain(local).filter_map(entry).collect())
     }
 
     pub async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
-        Ok(self.list(dir).await?.into_iter().find(|e| e.name == name))
+        let children = self.children(dir).await?;
+        let table = self.state.table();
+        let found = match children.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+            Ok(at) => Some(children[at].1),
+            Err(_) => {
+                let mut local = table.local_children.get(&dir).into_iter().flatten();
+                local.find(|(n, _)| n == name).map(|(_, id)| *id)
+            }
+        };
+        Ok(found.and_then(|id| {
+            Some(Entry {
+                name: name.to_owned(),
+                attr: table.attr(id)?,
+            })
+        }))
+    }
+
+    /// What is in a folder, apart from what is only on this computer.
+    async fn children(&self, dir: NodeId) -> Result<Arc<[(String, NodeId)]>, StreamError> {
+        let ttl = self.state.config.listing_ttl;
+        let shown = {
+            let mut table = self.state.table();
+            if matches!(table.content(dir), Some(Content::Local(_))) {
+                drop(table);
+                self.forget_restored(dir);
+                return Ok(Arc::new([]));
+            }
+            (table.shown_listing(dir, ttl), table.epoch)
+        };
+        let (shown, epoch) = shown;
+        if let Some(children) = shown {
+            return Ok(children);
+        }
+        let fetched = self.fetch_children(dir).await?;
+        let (children, record) = {
+            let mut table = self.state.table();
+            let record = self.store_listing(&mut table, dir, fetched);
+            let children = table.shown_listing(dir, ttl);
+            if table.epoch != epoch {
+                // Something changed here meanwhile: listed again next time.
+                table.listings.remove(&dir);
+            }
+            (children, record)
+        };
+        self.record_names(record);
+        Ok(children.unwrap_or_default())
     }
 
     /// Up to `size` bytes from `offset`, fetching only the blocks not cached yet.
@@ -798,18 +779,30 @@ where
         let block_size = self.state.config.block_size;
         let mut out = Vec::with_capacity(usize::try_from(end - offset).unwrap_or(0));
         for index in offset / block_size..=(end - 1) / block_size {
-            let block = self.block(id, version, index, file_size, ahead).await?;
-            let block_start = index * block_size;
-            let from = usize::try_from(offset.max(block_start) - block_start).unwrap_or(0);
-            let to = usize::try_from(end.min(block_start + block_size) - block_start).unwrap_or(0);
-            out.extend_from_slice(&block[from.min(block.len())..to.min(block.len())]);
+            let start = index * block_size;
+            let key = BlockKey {
+                file: id.clone(),
+                version: version.to_owned(),
+                index,
+            };
+            let len = (file_size - start).min(block_size);
+            let part = offset.max(start) - start..end.min(start + block_size) - start;
+            let cached = self.cache.read(&key, len, part.clone());
+            if let Some(data) = cached.map_err(AppError::Storage)? {
+                out.extend(data);
+                continue;
+            }
+            let block = self.fetch(id, version, index, file_size, ahead).await?;
+            let part =
+                usize::try_from(part.start).unwrap_or(0)..usize::try_from(part.end).unwrap_or(0);
+            out.extend_from_slice(&block[part]);
         }
         Ok(out)
     }
 
-    /// Block `index`, from the cache or else from Drive together with the
-    /// following blocks, `ahead` in all (fewer at the end of the file).
-    async fn block(
+    /// Gets block `index` from Drive, together with the following blocks,
+    /// `ahead` in all (fewer at the end of the file), and caches them.
+    async fn fetch(
         &self,
         id: &DriveItemId,
         version: &str,
@@ -824,17 +817,12 @@ where
             index,
         };
         let expected = |index: u64| file_size.saturating_sub(index * block_size).min(block_size);
-        // A short block (e.g. a cache entry cut off by a crash) is refetched.
-        if let Some(block) = self.cache.get(&key(index)).map_err(AppError::Storage)?
-            && block.len() as u64 == expected(index)
-        {
-            return Ok(block);
-        }
         let last = file_size.saturating_sub(1) / block_size;
         let count = ahead.min(last.saturating_sub(index) + 1);
         let token = self.tokens.access_token(self.account).await?;
         let data = self
             .drive
+            .google()
             .download_range(&token, id, index * block_size, count * block_size)
             .await
             .map_err(AppError::Drive)?;
@@ -857,16 +845,14 @@ where
                 "file changed while being read",
             )));
         }
-        let mut first = None;
-        for (n, chunk) in data
-            .chunks(usize::try_from(block_size).unwrap_or(usize::MAX))
-            .enumerate()
-        {
+        let block_len = usize::try_from(block_size).unwrap_or(usize::MAX);
+        for (n, chunk) in data.chunks(block_len).enumerate() {
             // Only slower the next time, e.g. on a full disk.
             let _ = self.cache.put(&key(index + n as u64), chunk);
-            first.get_or_insert_with(|| chunk.to_vec());
         }
-        Ok(first.unwrap_or_default())
+        let mut block = data;
+        block.truncate(block_len);
+        Ok(block)
     }
 
     /// Whether a file is still at `version` in Drive. Not asked every time,
@@ -876,8 +862,8 @@ where
         if checked.is_some_and(|at| at.elapsed() < self.state.config.recheck_after) {
             return true;
         }
-        match self.drive.item(token, id).await {
-            Ok(item) if version_of(&item) != version => false,
+        match self.drive.google().look(token, id).await {
+            Ok((item, _)) if version_of(&item) != version => false,
             Ok(_) => {
                 let mut table = self.state.table();
                 table.checked.insert(id.clone(), Instant::now());
@@ -995,6 +981,7 @@ where
                     None => {
                         let token = self.tokens.access_token(self.account).await?;
                         self.drive
+                            .google()
                             .children(&token, &folder)
                             .await
                             .map_err(AppError::Drive)?
@@ -1102,7 +1089,7 @@ where
                 .map(|(key, name)| (DriveItemId::new(format!("staged:{key}")), name.clone()))
                 .collect();
             let all = items.iter().map(|(id, name)| (id, name)).chain(&waiting);
-            let mut assigned = assign_names_keeping(all.map(|(id, n)| (id, n.clone())), |id| {
+            let mut assigned = assign_names(all.map(|(id, n)| (id, n.clone())), |id| {
                 if let Some(name) = waiting.get(id) {
                     return Some(name.clone());
                 }
@@ -1145,11 +1132,12 @@ where
             );
             listing.push((name, id));
         }
+        listing.sort();
         table.listings.insert(
             dir,
             Listing {
                 at: Instant::now(),
-                children: listing,
+                children: listing.into(),
                 expanded: false,
             },
         );

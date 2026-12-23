@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
+use astradrive_application::use_cases::{set_cache_limit, set_notifications, set_sync_root};
 use gtk::glib;
 
 use crate::autostart;
@@ -22,7 +23,7 @@ pub fn present(ctx: &Rc<Ctx>) {
         .valign(gtk::Align::Center)
         .build();
     root_row.add_suffix(&change);
-    match ctx.services.local.get_settings().execute() {
+    match ctx.services.local.load_settings() {
         Ok(settings) => root_row.set_subtitle(&settings.sync_root.display().to_string()),
         Err(e) => root_row.set_subtitle(&i18n.app_error(&e)),
     }
@@ -60,20 +61,14 @@ pub fn present(ctx: &Rc<Ctx>) {
         .active(
             ctx.services
                 .local
-                .get_settings()
-                .execute()
+                .load_settings()
                 .is_ok_and(|s| s.notifications),
         )
         .build();
     let ctx_for_notifications = ctx.clone();
     notifications_row.connect_active_notify(move |row| {
         let ctx = &ctx_for_notifications;
-        if let Err(e) = ctx
-            .services
-            .local
-            .set_notifications()
-            .execute(row.is_active())
-        {
+        if let Err(e) = set_notifications(&ctx.services.local.settings, row.is_active()) {
             ctx.toast(&ctx.i18n.app_error(&e));
         }
     });
@@ -109,7 +104,7 @@ pub fn present(ctx: &Rc<Ctx>) {
                 return;
             };
             let Some(path) = folder.path() else { return };
-            match ctx.services.local.set_sync_root().execute(path.clone()) {
+            match set_sync_root(&ctx.services.local.settings, path.clone()) {
                 Ok(()) => {
                     if let Some(row) = row.upgrade() {
                         row.set_subtitle(&path.display().to_string());
@@ -135,8 +130,7 @@ fn cache_group(ctx: &Rc<Ctx>, dialog: &adw::PreferencesDialog) -> adw::Preferenc
     let current = ctx
         .services
         .local
-        .get_settings()
-        .execute()
+        .load_settings()
         .map_or(astradrive_domain::Settings::DEFAULT_CACHE_LIMIT, |s| {
             s.cache_limit
         });
@@ -166,7 +160,7 @@ fn cache_group(ctx: &Rc<Ctx>, dialog: &adw::PreferencesDialog) -> adw::Preferenc
         let Some(bytes) = limits.get(row.selected() as usize) else {
             return;
         };
-        match ctx.services.local.set_cache_limit().execute(*bytes) {
+        match set_cache_limit(&ctx.services.local.settings, *bytes) {
             Ok(_) => {
                 // The background process applies it on its next round.
                 let usage_ref = usage_ref.clone();
@@ -233,11 +227,10 @@ fn show_usage(ctx: &Rc<Ctx>, row: &adw::ActionRow) {
     spawn(
         async move {
             let error = |e: astradrive_application::AppError| i18n.app_error(&e);
-            let settings = services.local.get_settings().execute().map_err(error)?;
-            let accounts = services.local.list_accounts().execute().map_err(error)?;
-            let cache = astradrive_composition::stream::open_cache(&i18n, settings.cache_limit)?;
+            let settings = services.local.load_settings().map_err(error)?;
+            let accounts = services.local.list_accounts().map_err(error)?;
             let usage = services
-                .offline(&cache)
+                .offline()
                 .cache_usage(&accounts)
                 .await
                 .map_err(error)?;
@@ -269,11 +262,9 @@ fn clear_cache(
     spawn(
         async move {
             let error = |e: astradrive_application::AppError| i18n.app_error(&e);
-            let settings = services.local.get_settings().execute().map_err(error)?;
-            let accounts = services.local.list_accounts().execute().map_err(error)?;
-            let cache = astradrive_composition::stream::open_cache(&i18n, settings.cache_limit)?;
+            let accounts = services.local.list_accounts().map_err(error)?;
             let freed = services
-                .offline(&cache)
+                .offline()
                 .clear_cache(&accounts)
                 .await
                 .map_err(error)?;

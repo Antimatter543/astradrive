@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use astradrive_domain::DriveItemId;
 
 use super::PortError;
@@ -15,7 +17,14 @@ pub struct BlockKey {
 /// Keeps downloaded blocks of streamed files. Implementations bound their
 /// size and drop what was used least recently.
 pub trait BlockCache: Sync {
-    fn get(&self, key: &BlockKey) -> Result<Option<Vec<u8>>, PortError>;
+    /// Part of a block of `len` bytes; `None` if it is not cached, or cut off
+    /// by a power cut.
+    fn read(
+        &self,
+        key: &BlockKey,
+        len: u64,
+        part: Range<u64>,
+    ) -> Result<Option<Vec<u8>>, PortError>;
 
     fn put(&self, key: &BlockKey, data: &[u8]) -> Result<(), PortError>;
 

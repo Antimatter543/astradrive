@@ -18,27 +18,23 @@
 use std::time::SystemTime;
 
 use astradrive_domain::local_name::drive_name;
-use astradrive_domain::{DriveItemId, ItemKind};
+use astradrive_domain::{DriveItem, DriveItemId, ItemKind};
 use md5::{Digest, Md5};
 
 use super::{
     Content, Entry, Node, NodeAttr, NodeId, NodeKind, Staging, StreamError, StreamingDrive, Table,
-    hex, is_md5,
+    hex, is_md5, version_of,
 };
 use crate::AppError;
 use crate::ports::{
-    AccessToken, Authenticator, BlockCache, CredentialStore, DriveService, PortError,
-    SettingsRepository, StagedFile, StagedTarget, StagingArea,
+    Authenticator, CredentialStore, DriveService, LocalChange, PortError, StagedFile, StagedTarget,
 };
 
-impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
+impl<A, C, D> StreamingDrive<'_, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    G: StagingArea,
 {
     /// Picks up files staged before a restart, so they are shown and uploaded.
     pub fn recover(&self) -> Result<usize, AppError> {
@@ -56,6 +52,8 @@ where
             });
         }
         let count = staged.len();
+        // While open, by the crash: what is in Drive is to go as well.
+        let mut trashed = Vec::new();
         let mut table = self.state.table();
         for mut staging in staged {
             let key = staging.file.key.clone();
@@ -68,11 +66,18 @@ where
                     }
                 } else {
                     staging.interrupted = true;
+                    if staging.file.trashed {
+                        trashed.push(id.clone());
+                    }
                 }
             }
             table.staged.insert(key, staging);
         }
         table.invalidate_all();
+        drop(table);
+        for id in trashed {
+            self.discard(&id)?;
+        }
         Ok(count)
     }
 
@@ -101,14 +106,26 @@ where
             if table.is_open(&key) {
                 return Ok(());
             }
-            let dirty = match table.staged.get(&key) {
-                Some(staging) => staging.dirty(),
-                None => return Ok(()),
+            let Some(staging) = table.staged.get(&key) else {
+                return Ok(());
             };
-            if !dirty {
+            let (dirty, trashed) = (staging.dirty(), staging.file.trashed);
+            if dirty {
+                (key, true)
+            } else if trashed {
+                // Uploaded and trashed while it was open.
+                let generation = staging.generation;
+                let StagedTarget::Existing { id, base_version } = staging.file.target.clone()
+                else {
+                    return Ok(());
+                };
+                drop(table);
+                self.finish_trashing(&key, generation, &id, base_version)?;
+                return Ok(());
+            } else {
                 show_uploaded(&mut table, &key);
+                (key, false)
             }
-            (key, dirty)
         };
         if dirty {
             // Saving the details waits for the content to be on disk. That
@@ -287,25 +304,9 @@ where
     /// Drive: from the index, or else the one it is shown under, which only
     /// differs for names not possible here and same-name siblings.
     fn name_in_drive(&self, node: NodeId, id: &DriveItemId) -> String {
-        let (folders, shown) = {
-            let table = self.state.table();
-            let folders: Vec<DriveItemId> = table
-                .dirs_of(node)
-                .into_iter()
-                .filter_map(|dir| match table.content(dir) {
-                    Some(Content::Folder(folder)) => Some(folder),
-                    _ => None,
-                })
-                .collect();
-            (folders, table.shown.get(&node).cloned())
-        };
-        folders
-            .iter()
-            .filter_map(|folder| self.drive.known_children(folder))
-            .flatten()
-            .find(|item| item.id == *id)
-            .map(|item| item.name)
-            .or(shown)
+        let known = self.drive.known_item(id).map(|item| item.name);
+        known
+            .or_else(|| self.state.table().shown.get(&node).cloned())
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -372,7 +373,7 @@ where
     }
 
     /// Uploads an edit of an existing file at once, as closing it does soon
-    /// after through `upload_pending`.
+    /// after through `ready_uploads`.
     #[cfg(test)]
     pub async fn flush(&self, node: NodeId) -> Result<Option<super::UploadOutcome>, StreamError> {
         let Ok(key) = self.staged_key(node) else {
@@ -393,13 +394,13 @@ where
             return result;
         }
         let parent = self.folder_of(dir)?;
-        let token = self.token_to_change().await?;
-        let id = self.new_id(&token).await?;
-        let item = self
-            .drive
-            .create_folder(&token, &id, &parent, name)
-            .await
-            .map_err(AppError::Drive)?;
+        let id = self.new_id().await?;
+        let create = LocalChange::CreateFolder {
+            parent: parent.clone(),
+            name: name.to_owned(),
+        };
+        let item = self.change(&id, Some(&parent), create).await?;
+        let item = item.ok_or(StreamError::NotFound)?;
         let mut table = self.state.table();
         let id = table.node_for(dir, item.id.to_string());
         table.nodes.insert(
@@ -454,7 +455,8 @@ where
                 if !self.list(entry.attr.id).await?.is_empty() {
                     return Err(StreamError::NotEmpty);
                 }
-                self.trash_item(&id, &self.folder_of(dir)?).await?;
+                self.discard_item(&id, &self.folder_of(dir)?, LocalChange::RemoveFolder)
+                    .await?;
             }
             Content::Root | Content::SharedDrives => return Err(StreamError::NotPermitted),
             _ => return Err(StreamError::NotDir),
@@ -590,27 +592,24 @@ where
                     {
                         return Ok(());
                     }
+                    if !self.can_discard(target.attr.id) {
+                        return Err(StreamError::NotPermitted);
+                    }
                     replaced = Some(target.attr.id);
                 }
             }
         }
         let name_in_drive = drive_name(new_name, &kind);
-        let token = self.token_to_change().await?;
-        self.drive
-            .move_item(&token, &drive_id, &old_parent, &new_parent, &name_in_drive)
-            .await
-            .map_err(AppError::Drive)?;
-        // Only now, so a connection lost before leaves both. It goes to the
+        let to_folder = (old_parent != new_parent).then(|| new_parent.clone());
+        let change = LocalChange::Move {
+            to: to_folder,
+            name: Some(name_in_drive.clone()),
+        };
+        self.change(&drive_id, Some(&old_parent), change).await?;
+        // Only now, so whatever goes wrong before leaves both. It goes to the
         // trash, where it can be restored.
-        if let Some(replaced) = replaced
-            && let Err(e) = self.trash_node(replaced, &new_parent).await
-        {
-            let old_name = drive_name(name, &kind);
-            let _ = self
-                .drive
-                .move_item(&token, &drive_id, &new_parent, &old_parent, &old_name)
-                .await;
-            return Err(e);
+        if let Some(replaced) = replaced {
+            self.trash_node(replaced, &new_parent).await?;
         }
         {
             let mut table = self.state.table();
@@ -632,8 +631,9 @@ where
         target: StagedTarget,
     ) -> Result<(), StreamError> {
         let existing = matches!(target, StagedTarget::Existing { .. });
-        let before = self.staged_file(key);
+        let mut before = None;
         let recorded = self.record(key, true, |file| {
+            before = Some(file.clone());
             file.name = name.to_owned();
             file.target = target;
             if existing {
@@ -643,8 +643,8 @@ where
             }
         })?;
         let file = recorded.ok_or(StreamError::NotFound)?;
-        if existing && let Some(id) = before.and_then(maybe_in_drive) {
-            self.drive.trash_if_there(&id).map_err(AppError::Storage)?;
+        if existing && let Some(id) = before.as_ref().and_then(maybe_in_drive) {
+            self.discard(id)?;
         }
         let mut table = self.state.table();
         let child = match &file.target {
@@ -733,6 +733,9 @@ where
             Content::Staged(key) => {
                 let file = self.staged_file(&key).ok_or(StreamError::NotFound)?;
                 if let StagedTarget::Existing { id, .. } = file.target {
+                    if let Some(sent) = file.sent {
+                        self.drive.add_ours(&id, sent);
+                    }
                     self.trash_item(&id, parent).await?;
                 }
                 self.drop_staged(&key)
@@ -749,39 +752,76 @@ where
         id: &DriveItemId,
         parent: &DriveItemId,
     ) -> Result<(), StreamError> {
-        let token = self.token_to_change().await?;
-        let item = match self.drive.known_item(id) {
-            Some(item) => item,
-            None => self.drive.item(&token, id).await.map_err(AppError::Drive)?,
+        let versions = vec![];
+        self.discard_item(id, parent, LocalChange::Trash { versions })
+            .await
+    }
+
+    /// Whether [`trash_node`](Self::trash_node) is allowed, as far as is known.
+    fn can_discard(&self, node: NodeId) -> bool {
+        let content = self.state.table().content(node);
+        let id = match content {
+            Some(Content::File { id, .. } | Content::Shortcut { id, .. }) => Some(id),
+            Some(Content::Staged(key)) => match self.staged_file(&key).map(|file| file.target) {
+                Some(StagedTarget::Existing { id, .. }) => Some(id),
+                _ => None,
+            },
+            _ => None,
         };
-        if item.capabilities.trash {
-            self.drive
-                .trash(&token, id)
-                .await
-                .map_err(AppError::Drive)?;
-        } else if item.capabilities.remove_from_my_drive {
-            self.drive
-                .remove_from_my_drive(&token, id, parent)
-                .await
-                .map_err(AppError::Drive)?;
-        } else {
-            return Err(StreamError::NotPermitted);
+        let item = id.and_then(|id| self.drive.known_item(&id));
+        item.is_none_or(|item| discardable(&item))
+    }
+
+    async fn discard_item(
+        &self,
+        id: &DriveItemId,
+        parent: &DriveItemId,
+        mut change: LocalChange,
+    ) -> Result<(), StreamError> {
+        let item = match self.drive.known_item(id) {
+            Some(item) => Some(item),
+            // Gone since it was listed; should it come back, it is not wanted.
+            None if self.drive.ready() => None,
+            None => {
+                let token = self.tokens.access_token(self.account).await?;
+                let item = self.drive.google().look(&token, id).await;
+                Some(item.map_err(AppError::Drive)?.0)
+            }
+        };
+        if let Some(item) = item {
+            if !discardable(&item) {
+                return Err(StreamError::NotPermitted);
+            }
+            if let LocalChange::Trash { versions } = &mut change
+                && item.kind != ItemKind::Folder
+            {
+                versions.push(version_of(&item));
+            }
         }
+        self.change(id, Some(parent), change).await?;
         Ok(())
     }
 
-    /// The token for changing folders and names: an empty one where that is
-    /// queued, as none could be had without internet.
-    pub(super) async fn token_to_change(&self) -> Result<AccessToken, AppError> {
-        if self.drive.queues_changes() {
-            return Ok(AccessToken::new(""));
+    /// Changes an item: here at once and later in Drive, or in Drive right
+    /// away while there is no index yet. Returns how it is now, if it is there.
+    pub(super) async fn change(
+        &self,
+        id: &DriveItemId,
+        from: Option<&DriveItemId>,
+        change: LocalChange,
+    ) -> Result<Option<DriveItem>, AppError> {
+        if self.drive.ready() {
+            let changed = self.drive.queue(id, from, change);
+            return changed.map_err(AppError::Storage);
         }
-        self.tokens.access_token(self.account).await
+        let token = self.tokens.access_token(self.account).await?;
+        let changed = self.drive.change_now(&token, id, from, change).await;
+        changed.map_err(AppError::Drive)
     }
 
     pub(super) fn drop_staged(&self, key: &str) -> Result<(), StreamError> {
         // Its details must not be saved again while it goes.
-        let _details = self.state.details();
+        let details = self.state.details();
         let dropped = {
             let mut table = self.state.table();
             let dropped = table.staged.remove(key).map(|staging| staging.file);
@@ -795,10 +835,27 @@ where
             }
             dropped
         };
-        if let Some(id) = dropped.and_then(maybe_in_drive) {
-            self.drive.trash_if_there(&id).map_err(AppError::Storage)?;
+        if let Some(id) = dropped.as_ref().and_then(maybe_in_drive) {
+            self.discard(id)?;
         }
         self.staging.remove(key).map_err(AppError::Storage)?;
+        drop(details);
+        if let Some(StagedFile {
+            target: StagedTarget::Existing { id, .. },
+            sent: Some(sent),
+            ..
+        }) = dropped
+        {
+            // It may be in Drive by now: not someone else's change, neither
+            // for deleting the file nor for what was saved over it.
+            self.drive.add_ours(&id, sent.clone());
+            let key = self.state.table().staged_by_drive.get(&id).cloned();
+            if let Some(key) = key {
+                self.record(&key, false, |file| {
+                    file.sent.get_or_insert(sent);
+                })?;
+            }
+        }
         Ok(())
     }
 
@@ -828,9 +885,9 @@ where
 }
 
 /// The id a new file has in Drive, if it was sent but no answer came.
-fn maybe_in_drive(file: StagedFile) -> Option<DriveItemId> {
-    match file.target {
-        StagedTarget::New { id, .. } if file.sent.is_some() => id,
+fn maybe_in_drive(file: &StagedFile) -> Option<&DriveItemId> {
+    match &file.target {
+        StagedTarget::New { id, .. } if file.sent.is_some() => id.as_ref(),
         _ => None,
     }
 }
@@ -845,9 +902,10 @@ struct Place {
 impl Table {
     /// Shows a node, now the child `child`, in another folder.
     fn moved(&mut self, from: Place, to: Place, child: &str) {
-        self.by_key
-            .retain(|(dir, _), node| *dir != from.dir || *node != from.node);
-        self.by_key.insert((to.dir, child.to_owned()), to.node);
+        if self.dir_of(from.node) == Some(from.dir) {
+            self.unplace(from.node);
+        }
+        self.place(to.node, to.dir, child.to_owned());
         self.shown.remove(&to.node);
         self.invalidate(from.dir);
         self.invalidate(to.dir);
@@ -880,8 +938,10 @@ fn show_uploaded(table: &mut Table, key: &str) {
             },
         );
         // It may have changed in Drive meanwhile.
-        for dir in table.dirs_of(node) {
-            table.invalidate(dir);
-        }
+        table.invalidate_around(node);
     }
+}
+
+fn discardable(item: &DriveItem) -> bool {
+    item.capabilities.trash || item.capabilities.remove_from_my_drive
 }

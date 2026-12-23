@@ -10,7 +10,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-humantime = "2.4.0"
+jiff = "1.1.1"
 astradrive-application = { path = "../application" }
 astradrive-domain = { path = "../domain" }
 oauth2 = { version = "5.0.0", default-features = false, features = ["reqwest", "rustls-tls"] }

@@ -11,27 +11,24 @@ pub type CountWaiting = fn(&Account) -> Result<usize, PortError>;
 /// Unlinks an account from AstraDrive: forgets its credentials, offline
 /// items and Drive index. What is not in Drive yet stays on disk, and gets
 /// there if the account is added again.
-pub struct RemoveAccount<'a, A, C, R, S, I> {
+pub struct RemoveAccount<'a, A, C> {
     tokens: &'a TokenProvider<A, C>,
-    accounts: &'a R,
-    settings: &'a S,
-    index: &'a I,
+    accounts: &'a dyn AccountRepository,
+    settings: &'a dyn SettingsRepository,
+    index: &'a dyn DriveIndex,
     waiting: CountWaiting,
 }
 
-impl<'a, A, C, R, S, I> RemoveAccount<'a, A, C, R, S, I>
+impl<'a, A, C> RemoveAccount<'a, A, C>
 where
     A: Authenticator,
     C: CredentialStore,
-    R: AccountRepository,
-    S: SettingsRepository,
-    I: DriveIndex,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
-        accounts: &'a R,
-        settings: &'a S,
-        index: &'a I,
+        accounts: &'a dyn AccountRepository,
+        settings: &'a dyn SettingsRepository,
+        index: &'a dyn DriveIndex,
         waiting: CountWaiting,
     ) -> Self {
         Self {

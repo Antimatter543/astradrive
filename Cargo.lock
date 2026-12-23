@@ -152,7 +152,7 @@ version = "0.1.0"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
- "humantime",
+ "jiff",
  "oauth2",
  "serde",
  "serde_json",
@@ -247,7 +247,6 @@ dependencies = [
 name = "astradrive-gui"
 version = "0.1.0"
 dependencies = [
- "astradrive-adapter-cache",
  "astradrive-adapter-dbus",
  "astradrive-application",
  "astradrive-composition",
@@ -1315,12 +1314,6 @@ name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hybrid-array"

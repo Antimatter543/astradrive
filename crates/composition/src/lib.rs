@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use astradrive_adapter_cache::DiskBlockCache;
 use astradrive_adapter_config::{TomlAccountRepository, TomlSettingsRepository};
 use astradrive_adapter_google::{
     CLIENT_ID_VAR, CLIENT_SECRET_VAR, CallbackPage, ClientConfig, ClientConfigError,
@@ -15,12 +16,13 @@ use astradrive_adapter_google::{
 };
 use astradrive_adapter_keyring::KeyringCredentialStore;
 use astradrive_adapter_sqlite::SqliteDriveIndex;
-use astradrive_application::TokenProvider;
+use astradrive_application::ports::{AccountRepository, SettingsRepository};
+use astradrive_application::streaming::StreamConfig;
 use astradrive_application::use_cases::{
-    AddAccount, DriveTrash, GetAccountStatus, GetSettings, ListAccounts, RemoveAccount,
-    SetCacheLimit, SetNotifications, SetSyncRoot,
+    AddAccount, DriveTrash, GetAccountStatus, Offline, RemoveAccount,
 };
-use astradrive_domain::Settings;
+use astradrive_application::{AppError, TokenProvider};
+use astradrive_domain::{Account, Settings};
 use astradrive_i18n::Localizer;
 
 /// A sign-in started by [`Services::add_account`], waiting for the user.
@@ -56,24 +58,15 @@ impl LocalServices {
         })
     }
 
-    pub fn list_accounts(&self) -> ListAccounts<'_, TomlAccountRepository> {
-        ListAccounts::new(&self.accounts)
+    /// The linked accounts, sorted by email.
+    pub fn list_accounts(&self) -> Result<Vec<Account>, AppError> {
+        let mut accounts = self.accounts.list().map_err(AppError::Storage)?;
+        accounts.sort_by(|a, b| a.email.as_str().cmp(b.email.as_str()));
+        Ok(accounts)
     }
 
-    pub fn get_settings(&self) -> GetSettings<'_, TomlSettingsRepository> {
-        GetSettings::new(&self.settings)
-    }
-
-    pub fn set_notifications(&self) -> SetNotifications<'_, TomlSettingsRepository> {
-        SetNotifications::new(&self.settings)
-    }
-
-    pub fn set_cache_limit(&self) -> SetCacheLimit<'_, TomlSettingsRepository> {
-        SetCacheLimit::new(&self.settings)
-    }
-
-    pub fn set_sync_root(&self) -> SetSyncRoot<'_, TomlSettingsRepository> {
-        SetSyncRoot::new(&self.settings)
+    pub fn load_settings(&self) -> Result<Settings, AppError> {
+        self.settings.load().map_err(AppError::Storage)
     }
 }
 
@@ -82,6 +75,8 @@ pub struct Services {
     pub local: LocalServices,
     pub tokens: Tokens,
     pub drive: GoogleDrive,
+    /// Downloaded content of every account's files.
+    pub cache: Arc<DiskBlockCache>,
 }
 
 impl Services {
@@ -99,8 +94,14 @@ impl Services {
             .await
             .map_err(|e| i18n.tr_args("error-credentials", [("details", e.to_string().into())]))?;
         let http = http_client();
+        let limit = local.load_settings().map_err(|e| i18n.app_error(&e))?;
+        let cache =
+            astradrive_adapter_config::cache_dir().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
+        let cache = DiskBlockCache::open(cache.join("blocks"), limit.cache_limit)
+            .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
         Ok(Self {
             local,
+            cache: Arc::new(cache),
             tokens: TokenProvider::new(
                 GoogleAuthenticator::new(config, http.clone(), page),
                 credentials,
@@ -111,14 +112,7 @@ impl Services {
 
     pub fn add_account(
         &self,
-    ) -> AddAccount<
-        '_,
-        GoogleAuthenticator,
-        KeyringCredentialStore,
-        GoogleDrive,
-        TomlAccountRepository,
-        TomlSettingsRepository,
-    > {
+    ) -> AddAccount<'_, GoogleAuthenticator, KeyringCredentialStore, GoogleDrive> {
         AddAccount::new(
             &self.tokens,
             &self.drive,
@@ -129,26 +123,11 @@ impl Services {
 
     pub fn account_status(
         &self,
-    ) -> GetAccountStatus<
-        '_,
-        GoogleAuthenticator,
-        KeyringCredentialStore,
-        GoogleDrive,
-        TomlAccountRepository,
-    > {
+    ) -> GetAccountStatus<'_, GoogleAuthenticator, KeyringCredentialStore, GoogleDrive> {
         GetAccountStatus::new(&self.tokens, &self.drive, &self.local.accounts)
     }
 
-    pub fn remove_account(
-        &self,
-    ) -> RemoveAccount<
-        '_,
-        GoogleAuthenticator,
-        KeyringCredentialStore,
-        TomlAccountRepository,
-        TomlSettingsRepository,
-        SqliteDriveIndex,
-    > {
+    pub fn remove_account(&self) -> RemoveAccount<'_, GoogleAuthenticator, KeyringCredentialStore> {
         RemoveAccount::new(
             &self.tokens,
             &self.local.accounts,
@@ -158,39 +137,20 @@ impl Services {
         )
     }
 
-    /// `cache` is the shared block cache (see [`stream::open_cache`]).
-    pub fn offline<'a>(
-        &'a self,
-        cache: &'a astradrive_adapter_cache::DiskBlockCache,
-    ) -> astradrive_application::use_cases::Offline<
-        'a,
-        GoogleAuthenticator,
-        KeyringCredentialStore,
-        GoogleDrive,
-        astradrive_adapter_cache::DiskBlockCache,
-        TomlSettingsRepository,
-        SqliteDriveIndex,
-    > {
-        let block_size = astradrive_application::streaming::StreamConfig::default().block_size;
-        astradrive_application::use_cases::Offline::new(
+    pub fn offline(&self) -> Offline<'_, GoogleAuthenticator, KeyringCredentialStore, GoogleDrive> {
+        Offline::new(
             &self.tokens,
             &self.drive,
-            cache,
+            &*self.cache,
             &self.local.settings,
             &*self.local.index,
-            block_size,
+            StreamConfig::default().block_size,
         )
     }
 
     pub fn drive_trash(
         &self,
-    ) -> DriveTrash<
-        '_,
-        GoogleAuthenticator,
-        KeyringCredentialStore,
-        GoogleDrive,
-        TomlSettingsRepository,
-    > {
+    ) -> DriveTrash<'_, GoogleAuthenticator, KeyringCredentialStore, GoogleDrive> {
         DriveTrash::new(&self.tokens, &self.drive, &self.local.settings)
     }
 }

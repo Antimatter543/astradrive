@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 
 use astradrive_domain::{Account, Drive, DriveItem, DriveItemId, StorageQuota, TrashedItem};
@@ -63,6 +62,16 @@ pub trait FileReader: Send {
     fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = Result<usize, PortError>> + Send;
 }
 
+/// Whether an item is in the trash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trashed {
+    No,
+    Itself,
+    /// With a folder it is in. Drive says so for some seconds more after that
+    /// folder was restored, or the item moved out of it.
+    WithFolder,
+}
+
 /// Google Drive API.
 pub trait DriveService: Sync {
     fn account_info(
@@ -76,56 +85,6 @@ pub trait DriveService: Sync {
         token: &AccessToken,
     ) -> impl Future<Output = Result<Vec<Drive>, PortError>> + Send;
 
-    /// The folder's children if known without asking Drive (e.g. from an
-    /// index); then no access token is needed, so they show offline too.
-    fn known_children(&self, _folder: &DriveItemId) -> Option<Vec<DriveItem>> {
-        None
-    }
-
-    /// The drives, if known without asking Drive, as `known_children`.
-    fn known_drives(&self) -> Option<Vec<Drive>> {
-        None
-    }
-
-    /// An item, if known without asking Drive, as `known_children`.
-    fn known_item(&self, _id: &DriveItemId) -> Option<DriveItem> {
-        None
-    }
-
-    /// An id for a new item, if one was kept.
-    fn known_new_id(&self) -> Option<DriveItemId> {
-        None
-    }
-
-    /// Whether creating folders, moving, trashing and restoring can be done
-    /// here at once and later in Drive: they are when given an empty token.
-    fn queues_changes(&self) -> bool {
-        false
-    }
-
-    /// Trashes an item that may be in Drive, though no answer said so, once
-    /// that is known; also after a restart, where changes are queued.
-    fn trash_if_there(&self, _id: &DriveItemId) -> Result<(), PortError> {
-        Ok(())
-    }
-
-    /// Tells that an earlier upload of `item` had worked after all.
-    fn arrived(&self, _item: &DriveItem) {}
-
-    /// Whether a folder was created here but not in Drive yet.
-    fn awaits_creation(&self, _folder: &DriveItemId) -> bool {
-        false
-    }
-
-    /// Local names recorded for items in `folder`, where there is an index
-    /// (see `DriveIndex::local_names`).
-    fn local_names(&self, _folder: &DriveItemId) -> HashMap<DriveItemId, String> {
-        HashMap::new()
-    }
-
-    /// Records them, where there is an index (see `DriveIndex::set_local_names`).
-    fn set_local_names(&self, _folder: &DriveItemId, _names: &HashMap<DriveItemId, String>) {}
-
     /// Items directly inside a folder, excluding trashed ones.
     fn children(
         &self,
@@ -133,18 +92,12 @@ pub trait DriveService: Sync {
         folder: &DriveItemId,
     ) -> impl Future<Output = Result<Vec<DriveItem>, PortError>> + Send;
 
-    fn item(
+    /// How an item is, also in the trash.
+    fn look(
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-    ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
-
-    /// As [`item`](Self::item), and whether it is in the trash.
-    fn item_and_trashed(
-        &self,
-        token: &AccessToken,
-        id: &DriveItemId,
-    ) -> impl Future<Output = Result<(DriveItem, bool), PortError>> + Send;
+    ) -> impl Future<Output = Result<(DriveItem, Trashed), PortError>> + Send;
 
     /// The current position in the change feed.
     fn changes_cursor(
@@ -195,13 +148,15 @@ pub trait DriveService: Sync {
         content: &mut R,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
 
-    /// Moves an item from one folder to another and/or renames it.
+    /// Renames an item and, if `to` is given, moves it there out of `from`
+    /// (`None`: it is in no folder of the user's). What is moved out of a
+    /// trashed folder is not in the trash any more.
     fn move_item(
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-        from: &DriveItemId,
-        to: &DriveItemId,
+        from: Option<&DriveItemId>,
+        to: Option<&DriveItemId>,
         name: &str,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
 

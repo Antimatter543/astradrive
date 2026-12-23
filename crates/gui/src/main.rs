@@ -80,8 +80,7 @@ fn activate(app: &adw::Application, hidden: bool) {
         while let Some(notice) = notices.recv().await {
             let enabled = notifying
                 .local
-                .get_settings()
-                .execute()
+                .load_settings()
                 .is_ok_and(|s| s.notifications);
             if let (true, Some(app)) = (enabled, app_ref.upgrade()) {
                 notifications::send(&app, &notice);

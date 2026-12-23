@@ -11,17 +11,14 @@
 
 use std::time::SystemTime;
 
-use astradrive_domain::ItemKind;
 use astradrive_domain::local_name::drive_name;
+use astradrive_domain::{DriveItem, DriveItemId};
 
 use super::{
     Content, Entry, LocalDir, Node, NodeId, ROOT, StreamError, StreamingDrive, is_ignored,
 };
 use crate::AppError;
-use crate::ports::{
-    Authenticator, BlockCache, CredentialStore, DriveService, SettingsRepository, StagedTarget,
-    StagingArea,
-};
+use crate::ports::{Authenticator, CredentialStore, DriveService, LocalChange, StagedTarget};
 
 /// `.Trash-<uid>` (or `.Trash`), as the freedesktop.org trash specification names it.
 pub(super) fn is_trash_name(name: &str) -> bool {
@@ -31,19 +28,47 @@ pub(super) fn is_trash_name(name: &str) -> bool {
             .is_some_and(|uid| !uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()))
 }
 
-impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
+impl<A, C, D> StreamingDrive<'_, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    G: StagingArea,
 {
     pub(super) fn local_dir(&self, node: NodeId) -> Option<LocalDir> {
         match self.state.table().content(node) {
             Some(Content::Local(kind)) => Some(kind),
             _ => None,
+        }
+    }
+
+    /// Forgets what is no longer in the trash, if `dir` lists what is: Drive
+    /// refused to trash it, or it was restored elsewhere.
+    pub(super) fn forget_restored(&self, dir: NodeId) {
+        if self.local_dir(dir) != Some(LocalDir::TrashFiles) {
+            return;
+        }
+        let trashed: Vec<(String, DriveItemId)> = {
+            let table = self.state.table();
+            let children = table.local_children.get(&dir).into_iter().flatten();
+            children
+                .filter_map(|(name, node)| match table.content(*node)? {
+                    Content::Trashed { id, .. } => Some((name.clone(), id)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (name, id) in trashed {
+            let parent = self
+                .drive
+                .known_item(&id)
+                .and_then(|i| i.parents.first().cloned());
+            if parent.is_some_and(|parent| self.drive.is_there(&parent).unwrap_or(false)) {
+                self.remove_local(dir, &name);
+                let info = format!("{name}.trashinfo");
+                for children in self.state.table().local_children.values_mut() {
+                    children.retain(|(name, _)| *name != info);
+                }
+            }
         }
     }
 
@@ -187,7 +212,7 @@ where
             self.trash_item(id, &self.folder_of(dir)?).await?;
         }
         let mut table = self.state.table();
-        table.by_key.retain(|(d, _), n| *d != dir || *n != node);
+        table.unplace(node);
         table.invalidate(dir);
         // Same node: the kernel keeps the moved file's inode under its new name.
         put_local(&mut table, trash_files, new_name, node, trashed);
@@ -203,6 +228,7 @@ where
         new_dir: NodeId,
         new_name: &str,
     ) -> Result<(), StreamError> {
+        self.forget_restored(dir);
         let entry = {
             let table = self.state.table();
             table
@@ -212,8 +238,8 @@ where
                 .and_then(|node| Some((node, table.content(node)?)))
         };
         let new_parent = self.folder_of(new_dir)?;
-        let (node, id, is_dir) = match entry {
-            Some((node, Content::Trashed { id, dir })) => (node, id, dir),
+        let (node, id) = match entry {
+            Some((node, Content::Trashed { id, .. })) => (node, id),
             Some((node, Content::Staged(key))) => {
                 // Not even uploaded yet.
                 let restored = self.record(&key, true, |file| {
@@ -227,15 +253,8 @@ where
                 let child = match &file.target {
                     StagedTarget::New { .. } => format!("staged:{key}"),
                     StagedTarget::Existing { id, .. } => {
-                        if let Some(item) = self.drive.known_item(id)
-                            && let Some(from) = item.parents.first()
-                        {
-                            let token = self.token_to_change().await?;
-                            let name = drive_name(new_name, &item.kind);
-                            self.drive
-                                .move_item(&token, id, from, &new_parent, &name)
-                                .await
-                                .map_err(AppError::Drive)?;
+                        if let Some(item) = self.drive.known_item(id) {
+                            self.put_back(&item, &new_parent, new_name).await?;
                         }
                         id.to_string()
                     }
@@ -244,34 +263,26 @@ where
                 if let Some(children) = table.local_children.get_mut(&dir) {
                     children.retain(|(n, _)| n != name);
                 }
-                table.by_key.insert((new_dir, child), node);
+                table.place(node, new_dir, child);
                 table.invalidate(new_dir);
                 return Ok(());
             }
             _ => return Err(StreamError::NotPermitted),
         };
-        let token = self.token_to_change().await?;
-        let item = self
-            .drive
-            .restore(&token, &id)
-            .await
-            .map_err(AppError::Drive)?;
-        let kind = if is_dir {
-            ItemKind::Folder
-        } else {
-            item.kind.clone()
+        let item = match self.drive.restore(&id).map_err(AppError::Storage)? {
+            Some(item) => item,
+            // Trashed before there was an index.
+            None => {
+                let token = self.tokens.access_token(self.account).await?;
+                let restored = self
+                    .drive
+                    .change_now(&token, &id, None, LocalChange::Restore)
+                    .await;
+                let restored = restored.map_err(AppError::Drive)?;
+                restored.ok_or(StreamError::NotFound)?
+            }
         };
-        let wanted_name = drive_name(new_name, &kind);
-        let old_parent = item.parents.first().cloned();
-        let item = if old_parent.as_ref() != Some(&new_parent) || item.name != wanted_name {
-            let from = old_parent.unwrap_or_else(|| new_parent.clone());
-            self.drive
-                .move_item(&token, &id, &from, &new_parent, &wanted_name)
-                .await
-                .map_err(AppError::Drive)?
-        } else {
-            item
-        };
+        let item = self.put_back(&item, &new_parent, new_name).await?;
         let mut table = self.state.table();
         if let Some(children) = table.local_children.get_mut(&dir) {
             children.retain(|(n, _)| n != name);
@@ -286,9 +297,31 @@ where
                 },
             );
         }
-        table.by_key.insert((new_dir, id.to_string()), node);
+        table.place(node, new_dir, id.to_string());
         table.invalidate(new_dir);
+        // What changed in a folder in the trash was not noticed.
+        table.invalidate(node);
         Ok(())
+    }
+
+    /// Moves and renames a restored item, if it goes elsewhere than where it was.
+    async fn put_back(
+        &self,
+        item: &DriveItem,
+        parent: &DriveItemId,
+        name: &str,
+    ) -> Result<DriveItem, StreamError> {
+        let name = drive_name(name, &item.kind);
+        let from = item.parents.first();
+        if from == Some(parent) && item.name == name {
+            return Ok(item.clone());
+        }
+        let change = LocalChange::Move {
+            to: (from != Some(parent)).then(|| parent.clone()),
+            name: Some(name),
+        };
+        let moved = self.change(&item.id, from, change).await?;
+        moved.ok_or(StreamError::NotFound)
     }
 
     /// Renames an entry within the desktop trash, replacing any of that name.

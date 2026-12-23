@@ -17,7 +17,6 @@ workspace = true
 adw = { version = "0.9.2", package = "libadwaita", features = ["v1_5"] }
 gtk = { version = "0.11", package = "gtk4", features = ["v4_14"] }
 ksni = "0.3.7"
-astradrive-adapter-cache = { path = "../adapter-cache" }
 astradrive-adapter-dbus = { path = "../adapter-dbus" }
 astradrive-application = { path = "../application" }
 astradrive-composition = { path = "../composition" }

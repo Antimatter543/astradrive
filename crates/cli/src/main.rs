@@ -9,6 +9,7 @@ use std::sync::Arc;
 use astradrive_adapter_dbus::Client;
 use astradrive_application::AppError;
 use astradrive_application::ports::{AccountRepository, PendingAuthorization};
+use astradrive_application::use_cases::{set_cache_limit, set_sync_root};
 use astradrive_composition::host::{self, StartError, SyncHost};
 use astradrive_composition::{LocalServices, Services};
 use astradrive_domain::{Account, DriveItemId, Email};
@@ -107,7 +108,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         },
         Command::Account(AccountCommand::List) => {
             let local = LocalServices::new(i18n)?;
-            let list = local.list_accounts().execute().map_err(app_error)?;
+            let list = local.list_accounts().map_err(app_error)?;
             if list.is_empty() {
                 println!("{}", i18n.tr("cli-account-list-empty"));
             }
@@ -152,11 +153,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             let services = Services::new(i18n).await?;
             let list = match email {
                 Some(email) => vec![find_account(&services.local, &email, i18n)?],
-                None => services
-                    .local
-                    .list_accounts()
-                    .execute()
-                    .map_err(app_error)?,
+                None => services.local.list_accounts().map_err(app_error)?,
             };
             if list.is_empty() {
                 println!("{}", i18n.tr("cli-account-list-empty"));
@@ -201,7 +198,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         }
         Command::Config(ConfigCommand::Show) => {
             let local = LocalServices::new(i18n)?;
-            let settings = local.get_settings().execute().map_err(app_error)?;
+            let settings = local.load_settings().map_err(app_error)?;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -214,10 +211,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             // Relative paths are a convenience of the command line: resolve them here.
             let path = std::path::absolute(&path).unwrap_or(path);
             let local = LocalServices::new(i18n)?;
-            local
-                .set_sync_root()
-                .execute(path.clone())
-                .map_err(app_error)?;
+            set_sync_root(&local.settings, path.clone()).map_err(app_error)?;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -247,8 +241,7 @@ async fn daemon(i18n: &Localizer) -> Result<(), String> {
     let services = Arc::new(Services::new(i18n).await?);
     let interval = services
         .local
-        .get_settings()
-        .execute()
+        .load_settings()
         .map_err(|e| i18n.app_error(&e))?
         .poll_interval_secs;
     let log = Box::new(|line: String| println!("{line}"));
@@ -282,15 +275,12 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
     let services = Services::new(i18n).await?;
     let settings = services
         .local
-        .get_settings()
-        .execute()
+        .load_settings()
         .map_err(|e| i18n.app_error(&e))?;
-    let cache = astradrive_composition::stream::open_cache(i18n, settings.cache_limit)?;
-    let offline = services.offline(&cache);
+    let offline = services.offline();
     let accounts = services
         .local
         .list_accounts()
-        .execute()
         .map_err(|e| i18n.app_error(&e))?;
     // Which streamed account a path is in, and where inside it.
     let locate = |path: &std::path::Path| -> Result<(Account, std::path::PathBuf), String> {
@@ -371,10 +361,8 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
 async fn cache(i18n: &Localizer, command: CacheCommand) -> Result<(), String> {
     let app_error = |e: AppError| i18n.app_error(&e);
     if let CacheCommand::Limit { bytes } = command {
-        let limit = LocalServices::new(i18n)?
-            .set_cache_limit()
-            .execute(bytes)
-            .map_err(app_error)?;
+        let local = LocalServices::new(i18n)?;
+        let limit = set_cache_limit(&local.settings, bytes).map_err(app_error)?;
         println!(
             "{}",
             i18n.tr_args("cli-cache-limit-set", [("limit", i18n.bytes(limit).into())])
@@ -386,14 +374,9 @@ async fn cache(i18n: &Localizer, command: CacheCommand) -> Result<(), String> {
         return Ok(());
     }
     let services = Services::new(i18n).await?;
-    let settings = services.local.get_settings().execute().map_err(app_error)?;
-    let accounts = services
-        .local
-        .list_accounts()
-        .execute()
-        .map_err(app_error)?;
-    let cache = astradrive_composition::stream::open_cache(i18n, settings.cache_limit)?;
-    let offline = services.offline(&cache);
+    let settings = services.local.load_settings().map_err(app_error)?;
+    let accounts = services.local.list_accounts().map_err(app_error)?;
+    let offline = services.offline();
     match command {
         CacheCommand::Show => {
             let usage = offline.cache_usage(&accounts).await.map_err(app_error)?;

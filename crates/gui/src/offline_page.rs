@@ -9,7 +9,7 @@ use astradrive_domain::{Account, DriveItemId, ItemKind};
 use astradrive_i18n::Localizer;
 use gtk::{gio, glib};
 
-use crate::ctx::{Ctx, keep_alive, navigation_page, open_cache, spawn, wake_host};
+use crate::ctx::{Ctx, keep_alive, navigation_page, spawn, wake_host};
 
 /// How often the list refreshes while something downloads (each refresh
 /// walks the offline folders in Drive, so not when nothing changes).
@@ -114,9 +114,8 @@ impl OfflinePage {
         let weak = Rc::downgrade(self);
         spawn(
             async move {
-                let cache = open_cache(&services, &i18n)?;
                 services
-                    .offline(&cache)
+                    .offline()
                     .status(&account)
                     .await
                     .map_err(|e| i18n.app_error(&e))
@@ -184,7 +183,7 @@ impl OfflinePage {
                 None => self.load(),
             };
         }
-        match self.ctx.services.local.get_settings().execute() {
+        match self.ctx.services.local.load_settings() {
             Ok(settings) => self.add(self.dir.join(settings.my_drive_folder), true),
             Err(e) => {
                 self.ctx.toast(&self.ctx.i18n.app_error(&e));
@@ -270,9 +269,8 @@ impl OfflinePage {
         let weak = Rc::downgrade(self);
         spawn(
             async move {
-                let cache = open_cache(&services, &i18n)?;
                 let item = services
-                    .offline(&cache)
+                    .offline()
                     .add(&account, &relative)
                     .await
                     .map_err(|e| i18n.app_error(&e))?;
@@ -306,9 +304,8 @@ impl OfflinePage {
         let weak = Rc::downgrade(self);
         spawn(
             async move {
-                let cache = open_cache(&services, &i18n)?;
                 services
-                    .offline(&cache)
+                    .offline()
                     .remove(&account, &id)
                     .map_err(|e| i18n.app_error(&e))?;
                 wake_host().await;

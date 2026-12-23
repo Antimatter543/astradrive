@@ -72,8 +72,13 @@ struct HookCache {
     full: AtomicBool,
 }
 impl BlockCache for HookCache {
-    fn get(&self, k: &BlockKey) -> Result<Option<Vec<u8>>, PortError> {
-        self.inner.get(k)
+    fn read(
+        &self,
+        k: &BlockKey,
+        len: u64,
+        part: std::ops::Range<u64>,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.inner.read(k, len, part)
     }
     fn put(&self, k: &BlockKey, d: &[u8]) -> Result<(), PortError> {
         if self.full.load(Ordering::Relaxed) {
@@ -101,15 +106,7 @@ impl BlockCache for HookCache {
         self.inner.clear_except(k)
     }
 }
-type HFs = StreamingDrive<
-    'static,
-    FakeAuth,
-    InMemoryCredentials,
-    FakeDrive,
-    HookCache,
-    InMemorySettings,
-    InMemoryStaging,
->;
+type HFs = Fs<'static>;
 fn hooked() -> (
     &'static World,
     &'static HookCache,
@@ -126,7 +123,7 @@ fn hooked() -> (
             &w.staging,
             &w.state,
             &w.account,
-            "conflict".into(),
+            &|| "conflict".into(),
         )
     })
 }
@@ -189,6 +186,7 @@ async fn deleting_as_the_upload_ends_is_kept() {
     for _ in 0..3 {
         fs().upload_pending(Uploads::All).await;
     }
+    w.send().await.unwrap();
     assert!(
         !w.live().iter().any(|f| f.1 == "one.txt"),
         "deleted file is back: {:?}",
@@ -233,10 +231,10 @@ async fn a_damaged_copy_is_never_edited_and_uploaded() {
 
 #[tokio::test]
 async fn an_older_change_feed_does_not_undo_a_save() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     let save = async |text: &str| {
-        let a = w.node(&["My Drive", "Docs", "a.txt"]).await;
+        let a = w.node_at(&["My Drive", "Docs", "a.txt"]).await;
         w.fs().hold(a);
         w.fs().open_write(a, true).await.unwrap();
         w.fs().write(a, 0, text.as_bytes()).unwrap();
@@ -259,11 +257,11 @@ async fn an_older_change_feed_does_not_undo_a_save() {
 
 #[tokio::test]
 async fn listing_all_of_drive_does_not_undo_what_was_done_meanwhile() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
-    w.index()
+    w.index
         .set_built(&w.account.id, SystemTime::now() - REBUILD_INTERVAL);
-    let docs = w.node(&["My Drive", "Docs"]).await;
+    let docs = w.node_at(&["My Drive", "Docs"]).await;
     w.fake().feed_lag.store(50, Ordering::Relaxed);
     let (u, _) = tokio::join!(w.update(), async {
         tokio::task::yield_now().await;
@@ -413,7 +411,7 @@ async fn closing_a_large_file_does_not_hold_up_writing_to_others() {
             s,
             &w.state,
             &w.account,
-            "conflict".into(),
+            &|| "conflict".into(),
         )
     };
     let docs = w.docs().await;
@@ -435,15 +433,11 @@ async fn closing_a_large_file_does_not_hold_up_writing_to_others() {
 /// Someone else's of the same name gets a number.
 #[tokio::test]
 async fn a_file_waiting_to_upload_keeps_its_name() {
-    let mut w = world(Duration::from_secs(60));
+    let w = world(Duration::from_secs(60));
     let docs = w.docs().await;
     w.put_new(docs, "notes.txt", "mine").await;
-    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone())).with_content(
-        "docs",
-        "theirs",
-        "notes.txt",
-        "theirs",
-    );
+    w.fake()
+        .add_content("docs", "theirs", "notes.txt", "theirs");
     w.state.table().invalidate_all();
     w.save("notes.txt", "mine, saved again").await;
     for _ in 0..3 {

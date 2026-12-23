@@ -307,7 +307,7 @@ async fn a_write_while_an_upload_is_being_recorded_survives_a_restart() {
             staging,
             state,
             &w.account,
-            "conflict".into(),
+            &|| "conflict".into(),
         )
     };
     let a = w.node("a.txt").await;
@@ -608,13 +608,9 @@ async fn a_connection_lost_while_saving_over_a_file_leaves_both() {
 
 #[tokio::test]
 async fn replacing_a_file_by_one_not_on_this_computer_downloads_nothing() {
-    let mut w = world(Duration::from_secs(60));
-    w.drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone())).with_content(
-        "docs",
-        "big",
-        "big.iso",
-        "far too much to download",
-    );
+    let w = world(Duration::from_secs(60));
+    let theirs = "far too much to download";
+    w.fake().add_content("docs", "big", "big.iso", theirs);
     let docs = w.docs().await;
 
     w.fs().rename(docs, "big.iso", docs, "a.txt").await.unwrap();
@@ -683,6 +679,6 @@ async fn blocks_cached_while_the_file_was_written_to_are_forgotten() {
         version: crate::use_cases::fakes::md5_hex(b"one"),
         index: 0,
     };
-    let cached = w.cache.get(&block).unwrap();
+    let cached = w.cache.read(&block, 3, 0..3).unwrap();
     assert!(cached.is_none_or(|data| data == b"one"));
 }

@@ -69,7 +69,8 @@ CREATE TABLE IF NOT EXISTS queued_changes (
     change     TEXT NOT NULL,
     parent_id  TEXT,
     name       TEXT,
-    version    TEXT
+    versions   TEXT,
+    from_id    TEXT
 );
 CREATE TABLE IF NOT EXISTS spare_ids (
     account_id TEXT NOT NULL,
@@ -304,7 +305,7 @@ fn apply(
 
 fn change_columns(
     change: &LocalChange,
-) -> (&'static str, Option<&str>, Option<&str>, Option<&str>) {
+) -> (&'static str, Option<&str>, Option<&str>, Option<String>) {
     match change {
         LocalChange::CreateFolder { parent, name } => {
             ("create", Some(parent.as_str()), Some(name), None)
@@ -315,8 +316,8 @@ fn change_columns(
             name.as_deref(),
             None,
         ),
-        LocalChange::Trash { version } => ("trash", None, None, version.as_deref()),
-        LocalChange::RemoveFromMyDrive { parent } => ("remove", Some(parent.as_str()), None, None),
+        LocalChange::Trash { versions } => ("trash", None, None, Some(versions.join("\n"))),
+        LocalChange::RemoveFolder => ("rmdir", None, None, None),
         LocalChange::Restore => ("restore", None, None, None),
     }
 }
@@ -334,15 +335,20 @@ fn row_to_change(row: &Row<'_>) -> rusqlite::Result<QueuedChange> {
         },
         "move" => LocalChange::Move { to: parent, name },
         "trash" => LocalChange::Trash {
-            version: row.get(6)?,
+            versions: row
+                .get::<_, String>(6)?
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect(),
         },
-        "remove" => LocalChange::RemoveFromMyDrive { parent: needed()? },
+        "rmdir" => LocalChange::RemoveFolder,
         "restore" => LocalChange::Restore,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
     Ok(QueuedChange {
         seq: row.get(0)?,
         id: DriveItemId::new(row.get::<_, String>(1)?),
+        from: row.get::<_, Option<String>>(7)?.map(DriveItemId::new),
         folder: row.get(2)?,
         change,
     })
@@ -504,7 +510,7 @@ impl DriveIndex for SqliteDriveIndex {
     fn queued(&self, account: &AccountId) -> Result<Vec<QueuedChange>, PortError> {
         self.read(|c| {
             c.prepare_cached(
-                "SELECT seq, item_id, folder, change, parent_id, name, version
+                "SELECT seq, item_id, folder, change, parent_id, name, versions, from_id
                  FROM queued_changes WHERE account_id = ?1 ORDER BY seq",
             )?
             .query_map(params![account.as_str()], row_to_change)?
@@ -519,12 +525,12 @@ impl DriveIndex for SqliteDriveIndex {
         now: &ItemChange,
     ) -> Result<i64, PortError> {
         let account = account.as_str();
-        let (change, parent, name, version) = change_columns(&queued.change);
+        let (change, parent, name, versions) = change_columns(&queued.change);
         self.write(|tx| {
             tx.prepare_cached(
                 "INSERT INTO queued_changes
-                 (account_id, item_id, folder, change, parent_id, name, version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, item_id, folder, change, parent_id, name, versions, from_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?
             .execute(params![
                 account,
@@ -533,7 +539,8 @@ impl DriveIndex for SqliteDriveIndex {
                 change,
                 parent,
                 name,
-                version
+                versions,
+                queued.from.as_ref().map(DriveItemId::as_str)
             ])?;
             let seq = tx.last_insert_rowid();
             apply(&tx, account, std::slice::from_ref(now))?;
@@ -861,10 +868,10 @@ mod tests {
                 name: None,
             },
             LocalChange::Trash {
-                version: Some("v1".into()),
+                versions: vec!["v1".into(), "v2".into()],
             },
-            LocalChange::Trash { version: None },
-            LocalChange::RemoveFromMyDrive { parent: id("root") },
+            LocalChange::Trash { versions: vec![] },
+            LocalChange::RemoveFolder,
             LocalChange::Restore,
         ];
         let index = SqliteDriveIndex::open(&path).unwrap();
@@ -873,6 +880,7 @@ mod tests {
             let mut one = QueuedChange {
                 seq: 0,
                 id: DriveItemId::new(format!("item-{n}")),
+                from: (n % 3 == 0).then(|| id("root")),
                 folder: n % 2 == 0,
                 change,
             };

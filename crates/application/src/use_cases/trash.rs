@@ -18,20 +18,23 @@ pub struct TrashEntry {
 }
 
 /// Shows an account's Google Drive trash and restores items from it.
-pub struct DriveTrash<'a, A, C, D, S> {
+pub struct DriveTrash<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
-    settings: &'a S,
+    settings: &'a dyn SettingsRepository,
 }
 
-impl<'a, A, C, D, S> DriveTrash<'a, A, C, D, S>
+impl<'a, A, C, D> DriveTrash<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    S: SettingsRepository,
 {
-    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a D, settings: &'a S) -> Self {
+    pub fn new(
+        tokens: &'a TokenProvider<A, C>,
+        drive: &'a D,
+        settings: &'a dyn SettingsRepository,
+    ) -> Self {
         Self {
             tokens,
             drive,
@@ -59,7 +62,7 @@ where
                 Some(parent) => {
                     if !names.contains_key(parent) {
                         // A parent that is gone (or not shared with us) just has no name.
-                        let name = self.drive.item(&token, parent).await.ok().map(|p| p.name);
+                        let name = self.drive.look(&token, parent).await.ok().map(|p| p.0.name);
                         names.insert(parent.clone(), name);
                     }
                     names[parent].clone()

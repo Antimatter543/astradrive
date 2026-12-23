@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use astradrive_adapter_cache::DiskBlockCache;
 use astradrive_adapter_dbus::{
     HostControl, HostStatus, STATE_IDLE, STATE_OFFLINE, STATE_SYNCING, ServeError,
 };
 use astradrive_application::AppError;
+use astradrive_application::ports::BlockCache;
 use astradrive_application::use_cases::OfflineFile;
 use astradrive_domain::{Account, AccountId, DriveItemId, Settings};
 use astradrive_i18n::{FluentValue, Localizer};
@@ -24,6 +24,10 @@ use crate::Services;
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 const MOUNT_RETRY: Duration = Duration::from_secs(5);
+
+/// Offline files are looked at on disk again this often though nothing
+/// changed, should some be missing.
+const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 /// Offline files downloaded at the same time. Google takes over a second to
 /// answer, however small the file, but answers this many at once as fast as one.
@@ -170,14 +174,14 @@ async fn run(
 ) {
     let mut mounts = Mounts::default();
     loop {
-        let settings = services.local.get_settings().execute();
+        let settings = services.local.load_settings();
         let interval = settings
             .as_ref()
             .map_or(Settings::DEFAULT_POLL_INTERVAL_SECS, |s| {
                 s.poll_interval_secs
             });
         let accounts = settings.and_then(|settings| {
-            let accounts = services.local.list_accounts().execute()?;
+            let accounts = services.local.list_accounts()?;
             mounts.reconcile(&services, &settings, &accounts, &i18n, &reporter);
             Ok(accounts)
         });
@@ -205,6 +209,7 @@ async fn run(
                     None => return,
                     Some(Command::SyncNow) => {
                         mounts.check_now();
+                        mounts.look_again();
                         break;
                     }
                     Some(Command::Shutdown(done)) => {
@@ -219,6 +224,10 @@ async fn run(
 }
 
 type OfflineItems = BTreeMap<AccountId, BTreeSet<DriveItemId>>;
+
+/// The offline items, and the state of each account's index: while neither
+/// changes, there is nothing new to download.
+type ToKeep = (OfflineItems, BTreeMap<AccountId, u64>);
 
 type Pins = Arc<Mutex<HashMap<AccountId, Vec<(DriveItemId, String)>>>>;
 
@@ -253,7 +262,6 @@ impl Downloads {
 /// alike (no connection, a full disk).
 async fn download_all(
     services: &Arc<Services>,
-    cache: &Arc<DiskBlockCache>,
     account: &Account,
     files: Vec<(OfflineFile, u64)>,
     downloads: &Arc<Downloads>,
@@ -261,7 +269,7 @@ async fn download_all(
     let queue = Arc::new(Mutex::new(VecDeque::from(files)));
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..DOWNLOADS {
-        let (services, cache, account) = (services.clone(), cache.clone(), account.clone());
+        let (services, account) = (services.clone(), account.clone());
         let (queue, downloads) = (queue.clone(), downloads.clone());
         workers.spawn(async move {
             let mut failed = 0;
@@ -270,8 +278,7 @@ async fn download_all(
                 let Some((file, bytes)) = next else {
                     return Ok(failed);
                 };
-                let offline = services.offline(&cache);
-                match offline.download(&account, &[file]).await {
+                match services.offline().download(&account, &[file]).await {
                     Ok(_) => {}
                     Err(AppError::Drive(e)) if !e.is_unreachable() => failed += 1,
                     Err(e) => return Err(e),
@@ -300,11 +307,12 @@ async fn download_all(
 struct Mounts {
     mounted: HashMap<AccountId, (PathBuf, crate::stream::StreamMount)>,
     unmounting: HashMap<AccountId, tokio::task::JoinHandle<()>>,
-    cache: Option<Arc<DiskBlockCache>>,
     /// Keeps offline items downloaded; one run at a time.
     offline: Option<tokio::task::JoinHandle<()>>,
     /// What that run keeps offline.
     wanted: OfflineItems,
+    /// What the last run that got everything found to keep, and when.
+    kept: Arc<Mutex<Option<(Instant, ToKeep)>>>,
     /// The files each account keeps offline, as last known.
     pins: Pins,
     downloads: Arc<Downloads>,
@@ -356,6 +364,11 @@ impl Mounts {
         status
     }
 
+    /// Offline files are looked at on disk again, though nothing changed.
+    fn look_again(&self) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Pins the files of every streamed account's offline items and
     /// downloads what is missing, in the background.
     fn refresh_offline(
@@ -374,26 +387,28 @@ impl Mounts {
             // the rest is downloaded.
             task.abort();
         }
-        self.wanted.clone_from(wanted);
-        let Some(cache) = self.cache.clone() else {
+        let mounted = self.mounted.iter();
+        let indexes = mounted.map(|(id, (_, mount))| (id.clone(), mount.index_changes()));
+        let to_keep = (wanted.clone(), indexes.collect());
+        let mut last = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&*last, Some((at, kept)) if *kept == to_keep && at.elapsed() < RECHECK) {
             return;
-        };
-        let preloaders: HashMap<AccountId, crate::stream::Preloader> = self
-            .mounted
-            .iter()
-            .map(|(id, (_, mount))| (id.clone(), mount.preloader()))
-            .collect();
+        }
+        *last = None;
+        drop(last);
+        self.wanted.clone_from(wanted);
+        let kept = self.kept.clone();
         let (services, reporter, i18n) = (services.clone(), reporter.clone(), i18n.clone());
         let (pins, downloads) = (self.pins.clone(), self.downloads.clone());
         self.offline = Some(tokio::spawn(async move {
-            let offline = services.offline(&cache);
+            let mut complete = true;
             let mut wanted = Vec::new();
             if let Ok(mut pins) = pins.lock() {
                 pins.retain(|id, _| accounts.iter().any(|a| a.id == *id));
             }
             let count = accounts.len();
             for account in accounts {
-                match offline.files(&account).await {
+                match services.offline().files(&account).await {
                     Ok(files) => {
                         let keep = files.iter().map(|f| (f.id.clone(), f.version.clone()));
                         if let Ok(mut pins) = pins.lock() {
@@ -402,36 +417,43 @@ impl Mounts {
                         wanted.push((account, files));
                     }
                     Err(e) => {
+                        complete = false;
                         (reporter.log)(format!("{}: {}", account.email, i18n.app_error(&e)));
                     }
                 }
             }
-            // Pinned first: what is about to be downloaded is never evicted.
-            // Pinning replaces what was pinned: not before knowing all of it.
-            let all = pins
-                .lock()
-                .ok()
-                .filter(|pins| pins.len() == count)
-                .map(|pins| pins.values().flatten().cloned().collect::<Vec<_>>());
-            if let Some(files) = all {
-                astradrive_application::ports::BlockCache::pin(&*cache, &files);
-            }
-            let wanted: Vec<_> = wanted
-                .into_iter()
-                .map(|(account, files)| (account, offline.missing(files)))
-                .collect();
+            // Looks at every block on disk.
+            let local = services.clone();
+            let looked = tokio::task::spawn_blocking(move || {
+                // Pinned first: what is about to be downloaded is never
+                // evicted. Pinning replaces what was pinned: not before
+                // knowing all of it. Locked meanwhile, or an aborted run
+                // could still undo what the one after it pinned.
+                if let Ok(pins) = pins.lock()
+                    && pins.len() == count
+                {
+                    let all: Vec<_> = pins.values().flatten().cloned().collect();
+                    local.cache.pin(&all);
+                }
+                let lacking = |files| local.offline().missing(files);
+                let wanted = wanted.into_iter().map(|(a, files)| (a, lacking(files)));
+                wanted.collect::<Vec<_>>()
+            });
+            let Ok(wanted) = looked.await else { return };
             let bytes = wanted.iter().flat_map(|(_, files)| files).map(|(_, n)| n);
             downloads.bytes_left.store(bytes.sum(), Ordering::Relaxed);
             for (account, files) in wanted {
                 let email = account.email.to_string();
-                match download_all(&services, &cache, &account, files, &downloads).await {
+                match download_all(&services, &account, files, &downloads).await {
                     Ok(0) => downloads.set_problem(email, None),
                     Ok(failed) => {
+                        complete = false;
                         let count = [("count", failed.into())];
                         let problem = i18n.tr_args("status-download-failed", count);
                         downloads.set_problem(email, Some(problem));
                     }
                     Err(e) => {
+                        complete = false;
                         let problem = i18n.app_error(&e);
                         (reporter.log)(format!("{email}: {problem}"));
                         // Without a connection there is nothing to tell: what
@@ -439,14 +461,9 @@ impl Mounts {
                         downloads.set_problem(email, (!e.is_unreachable()).then_some(problem));
                     }
                 }
-                // Their folders too, so they can be browsed without internet.
-                if let Some(preloader) = preloaders.get(&account.id) {
-                    let settings = services.local.get_settings().execute();
-                    let ids: Vec<_> = settings
-                        .map(|s| s.offline_items(&account.id).cloned().collect())
-                        .unwrap_or_default();
-                    preloader.preload(&ids).await;
-                }
+            }
+            if complete && let Ok(mut kept) = kept.lock() {
+                *kept = Some((Instant::now(), to_keep));
             }
         }));
     }
@@ -504,10 +521,8 @@ impl Mounts {
         }
         self.unmounting.retain(|_, task| !task.is_finished());
         // Changed in Preferences or from the CLI.
-        if let Some(cache) = &self.cache
-            && cache.limit() != settings.cache_limit
-        {
-            let cache = cache.clone();
+        if services.cache.limit() != settings.cache_limit {
+            let cache = services.cache.clone();
             let limit = settings.cache_limit;
             tokio::task::spawn_blocking(move || cache.set_limit(limit));
         }
@@ -543,19 +558,8 @@ impl Mounts {
                 ));
                 continue;
             }
-            let cache = match &self.cache {
-                Some(cache) => cache.clone(),
-                None => match crate::stream::open_cache(i18n, settings.cache_limit) {
-                    Ok(cache) => self.cache.insert(cache).clone(),
-                    Err(message) => {
-                        problem(message);
-                        continue;
-                    }
-                },
-            };
             match crate::stream::mount(
                 services.clone(),
-                cache,
                 account.clone(),
                 &dir,
                 i18n.clone(),

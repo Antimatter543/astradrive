@@ -9,20 +9,22 @@
 //! Rules when sending them:
 //! - Each looks at what Drive has by then, so repeating one whose answer got
 //!   lost does nothing, and what was changed elsewhere meanwhile stays: a
-//!   rename does not move back what was moved elsewhere, and a file edited
-//!   elsewhere is not trashed.
-//! - One that Drive refuses is undone here, and told.
+//!   rename does not move back what was moved elsewhere, a file edited
+//!   elsewhere is not trashed, nor is a folder removed that is not empty.
+//! - One that Drive refuses is undone here, and told. A folder that what was
+//!   undone is in again is not trashed either.
 //! - Those that depend on each other are sent in order, others side by side.
 //! - A folder is trashed once what is in it is uploaded, so the trash has it.
 
 use std::collections::{HashMap, HashSet};
+use std::time::SystemTime;
 
 use astradrive_domain::{Account, Capabilities, DriveItem, DriveItemId, ItemKind};
 
-use super::{IndexUpdate, IndexedDrive, StreamState, version_of};
+use super::{IndexUpdate, IndexedDrive, StreamState, content_of, version_of};
 use crate::ports::{
-    AccessToken, Authenticator, CredentialStore, DriveIndex, DriveService, ItemChange, LocalChange,
-    PortError, QueuedChange,
+    AccessToken, Authenticator, CredentialStore, DriveService, ItemChange, LocalChange, PortError,
+    QueuedChange, Trashed,
 };
 use crate::{AppError, TokenProvider};
 
@@ -32,10 +34,11 @@ pub(super) struct Pending {
     pub(super) queue: Vec<QueuedChange>,
     /// `seq` of those being sent.
     sending: HashSet<i64>,
-    /// What was trashed since the mount started, to bring it back.
-    pub(super) trashed: HashMap<DriveItemId, DriveItem>,
+    /// How items last looked that are trashed, or may be in Drive, to bring
+    /// them back.
+    pub(super) last_seen: HashMap<DriveItemId, DriveItem>,
     /// Versions that came from this computer, not from elsewhere.
-    pub(super) ours: HashSet<(DriveItemId, String)>,
+    ours: HashMap<DriveItemId, HashSet<String>>,
     /// What Drive confirmed to have changed for this computer since the last
     /// index update began. What Drive was answering meanwhile may be older.
     pub(super) confirmed: HashMap<DriveItemId, ItemChange>,
@@ -51,83 +54,112 @@ impl Pending {
 
     /// How an item is with the queued changes made to it, given how it is in
     /// Drive.
-    pub(super) fn project(&self, in_drive: ItemChange) -> ItemChange {
+    pub(super) fn project(&mut self, in_drive: ItemChange) -> ItemChange {
         let id = in_drive.id().clone();
-        let mut changes = self.queue.iter().filter(|q| q.id == id).peekable();
-        if changes.peek().is_none() {
+        if !self.queue.iter().any(|q| q.id == id) {
             return in_drive;
         }
-        let (mut item, mut there) = self.known(in_drive);
-        for queued in changes {
-            make(&id, &queued.change, &mut item, &mut there);
-        }
-        shown(id, item, there)
-    }
-
-    /// How an item is after one more change to it, given how it is here.
-    pub(super) fn with(&self, change: &LocalChange, before: ItemChange) -> ItemChange {
-        let id = before.id().clone();
-        let (mut item, mut there) = self.known(before);
-        make(&id, change, &mut item, &mut there);
-        shown(id, item, there)
-    }
-
-    fn known(&self, item: ItemChange) -> (Option<DriveItem>, bool) {
-        match item {
+        let (mut item, mut there) = match in_drive {
             ItemChange::Changed(item) => (Some(item), true),
-            ItemChange::Removed(id) => (self.trashed.get(&id).cloned(), false),
+            ItemChange::Removed(_) => (self.last_seen.get(&id).cloned(), false),
+        };
+        for queued in self.queue.iter().filter(|q| q.id == id) {
+            make(queued, &mut item, &mut there);
+        }
+        self.shown(id, item, there)
+    }
+
+    fn shown(&mut self, id: DriveItemId, item: Option<DriveItem>, there: bool) -> ItemChange {
+        match item {
+            Some(item) if there => ItemChange::Changed(item),
+            Some(item) => {
+                self.last_seen.insert(id.clone(), item);
+                ItemChange::Removed(id)
+            }
+            None => ItemChange::Removed(id),
         }
     }
 
-    /// The first change that does not depend on one before it. Folders for
-    /// which `holds_unsent` are trashed later, and so are those trashed after
-    /// them: they may have been around them.
-    fn next(&self, holds_unsent: impl Fn(&DriveItemId) -> bool) -> Option<&QueuedChange> {
-        let mut held = false;
+    /// Notes how an item is in Drive after a change from here. Returns how it
+    /// is to be shown.
+    pub(super) fn confirm(&mut self, now: ItemChange) -> ItemChange {
+        if let ItemChange::Changed(item) = &now {
+            let ours = self.ours.entry(item.id.clone()).or_default();
+            ours.insert(version_of(item));
+        }
+        self.confirmed.insert(now.id().clone(), now.clone());
+        self.project(now)
+    }
+
+    /// The first change that can be sent now. `around`: the folders around
+    /// one, and itself.
+    fn next(
+        &self,
+        uploads: &Uploading,
+        around: impl Fn(&DriveItemId) -> HashSet<DriveItemId>,
+    ) -> Option<&QueuedChange> {
         self.queue.iter().enumerate().find_map(|(n, queued)| {
-            if queued.folder && matches!(queued.change, LocalChange::Trash { .. }) {
-                held = held || holds_unsent(&queued.id);
-                if held {
-                    return None;
+            let (before, after) = (&self.queue[..n], &self.queue[n + 1..]);
+            // Then what is in it may wait for that, and so for this.
+            let comes_back =
+                |q: &QueuedChange| q.id == queued.id && q.change == LocalChange::Restore;
+            let waits = self.sending.contains(&queued.seq)
+                // The older of two answers could be taken for the newer.
+                || uploads.items.contains(&queued.id)
+                || before.iter().any(|e| waits_for(queued, e))
+                || match queued.change {
+                    _ if after.iter().any(comes_back) => false,
+                    LocalChange::Trash { .. } => uploads.around.contains(&queued.id),
+                    // What was in it has to be out of it first, also what
+                    // was still being uploaded into it.
+                    LocalChange::RemoveFolder => {
+                        let was_in_it = |q: &QueuedChange| q.from.as_ref() == Some(&queued.id);
+                        uploads.any || self.queue.iter().any(was_in_it)
+                    }
+                    _ => false,
                 }
-            }
-            let ready = !self.sending.contains(&queued.seq)
-                && !self.queue[..n].iter().any(|e| waits_for(queued, e));
-            ready.then_some(queued)
+                // Until then it may be in a trashed folder.
+                || queued.needs().is_some_and(|needed| {
+                    before.iter().any(moves_folder) && {
+                        let around = around(needed);
+                        let mut moves = before.iter().filter(|q| moves_folder(q));
+                        moves.any(|q| around.contains(&q.id))
+                    }
+                });
+            (!waits).then_some(queued)
         })
     }
 
-    pub(super) fn creates(&self, folder: &DriveItemId) -> bool {
-        let is_it = |q: &QueuedChange| {
-            q.id == *folder && matches!(q.change, LocalChange::CreateFolder { .. })
-        };
-        self.queue.iter().any(is_it)
-    }
-
-    fn trashes(&self, id: &DriveItemId) -> bool {
-        self.queue
-            .iter()
-            .any(|q| q.id == *id && matches!(q.change, LocalChange::Trash { .. }))
+    /// The change that takes an item away here, if that is the last one.
+    fn discarded(&self, id: &DriveItemId) -> Option<(usize, &QueuedChange)> {
+        let mut changes = self.queue.iter().enumerate().rev();
+        changes
+            .find(|(_, q)| q.id == *id)
+            .filter(|(_, q)| discards(q))
     }
 }
 
-fn shown(id: DriveItemId, item: Option<DriveItem>, there: bool) -> ItemChange {
-    match item {
-        Some(item) if there => ItemChange::Changed(item),
-        _ => ItemChange::Removed(id),
-    }
+fn discards(queued: &QueuedChange) -> bool {
+    matches!(
+        queued.change,
+        LocalChange::Trash { .. } | LocalChange::RemoveFolder
+    )
 }
 
-/// Makes `change` to an item; `there`: not in the trash or gone.
-fn make(id: &DriveItemId, change: &LocalChange, item: &mut Option<DriveItem>, there: &mut bool) {
-    match change {
+fn moves_folder(queued: &QueuedChange) -> bool {
+    queued.folder && matches!(queued.change, LocalChange::Move { to: Some(_), .. })
+}
+
+/// Makes a change to an item; `there`: not in the trash or gone.
+fn make(queued: &QueuedChange, item: &mut Option<DriveItem>, there: &mut bool) {
+    match &queued.change {
         LocalChange::CreateFolder { parent, name } => {
             if item.is_none() {
                 *item = Some(DriveItem {
-                    id: id.clone(),
+                    id: queued.id.clone(),
                     name: name.clone(),
                     kind: ItemKind::Folder,
-                    modified: std::time::SystemTime::now(),
+                    modified: SystemTime::now(),
                     parents: vec![parent.clone()],
                     capabilities: Capabilities::default(),
                 });
@@ -139,36 +171,47 @@ fn make(id: &DriveItemId, change: &LocalChange, item: &mut Option<DriveItem>, th
                 if let Some(to) = to
                     && !item.parents.contains(to)
                 {
-                    item.parents = vec![to.clone()];
+                    let from = item
+                        .parents
+                        .iter()
+                        .position(|p| Some(p) == queued.from.as_ref());
+                    match from {
+                        Some(at) => item.parents[at] = to.clone(),
+                        None => item.parents = vec![to.clone()],
+                    }
                 }
                 if let Some(name) = name {
                     item.name.clone_from(name);
                 }
             }
         }
-        LocalChange::Trash { .. } | LocalChange::RemoveFromMyDrive { .. } => *there = false,
+        LocalChange::Trash { .. } | LocalChange::RemoveFolder => *there = false,
         LocalChange::Restore => *there = true,
     }
 }
 
 /// Whether `later` can only be sent once `earlier` is done.
 fn waits_for(later: &QueuedChange, earlier: &QueuedChange) -> bool {
-    let into = match &later.change {
-        LocalChange::CreateFolder { parent, .. } => Some(parent),
-        LocalChange::Move { to, .. } => to.as_ref(),
-        _ => None,
-    };
-    let moves =
-        |q: &QueuedChange| q.folder && matches!(&q.change, LocalChange::Move { to: Some(_), .. });
-    let trashes = |q: &QueuedChange| matches!(q.change, LocalChange::Trash { .. });
     earlier.id == later.id
-        || into == Some(&earlier.id)
+        || later.needs() == Some(&earlier.id)
         // Folders moved into each other's subfolders keep their order, and
         // what was moved out of a folder must be out before it is trashed.
-        || (moves(later) && moves(earlier))
-        || (later.folder && trashes(later) && !trashes(earlier))
+        || (moves_folder(later) && moves_folder(earlier))
+        || (later.folder
+            && matches!(later.change, LocalChange::Trash { .. })
+            && !discards(earlier))
         // What was in a restored folder may have been moved out of it.
         || (earlier.folder && earlier.change == LocalChange::Restore)
+}
+
+/// What the change queue has to know of uploads.
+struct Uploading {
+    /// Folders with files in them that are not uploaded yet.
+    around: HashSet<DriveItemId>,
+    /// The files in Drive being uploaded to.
+    items: HashSet<DriveItemId>,
+    /// Whether any is, or may already be in Drive.
+    any: bool,
 }
 
 /// A change that could not be made in Drive, and was undone here.
@@ -179,22 +222,21 @@ pub struct Undone {
 }
 
 /// Makes an account's queued changes in Drive.
-pub struct SendChanges<'a, A, C, D, I> {
+pub struct SendChanges<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
-    drive: &'a IndexedDrive<D, I>,
+    drive: &'a IndexedDrive<D>,
     state: &'a StreamState,
 }
 
-impl<'a, A, C, D, I> SendChanges<'a, A, C, D, I>
+impl<'a, A, C, D> SendChanges<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    I: DriveIndex,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
-        drive: &'a IndexedDrive<D, I>,
+        drive: &'a IndexedDrive<D>,
         state: &'a StreamState,
     ) -> Self {
         Self {
@@ -204,17 +246,26 @@ where
         }
     }
 
-    /// Sends one change, and returns what it undid, if Drive refused it.
+    /// Sends one change, and returns what was undone, if Drive refused it.
     /// `None` if there is none, or those left wait for one being sent or for
     /// an upload. After an error (no connection) it is still queued. Several
     /// may run at once. The index should be up to date with Drive.
-    pub async fn next(&self, account: &Account) -> Option<Result<Option<Undone>, AppError>> {
-        let unsent = self.state.unsent();
+    pub async fn next(&self, account: &Account) -> Option<Result<Vec<Undone>, AppError>> {
         let queued = {
+            // Both locked, so no upload of the same item begins in between.
+            let table = self.state.table();
             let mut pending = self.drive.pending();
-            let holds_unsent =
-                |folder: &DriveItemId| unsent.iter().any(|at| self.drive.is_inside(at, folder));
-            let queued = pending.next(holds_unsent)?.clone();
+            if pending.queue.is_empty() {
+                return None;
+            }
+            let (unsent, any) = table.on_their_way();
+            let uploads = Uploading {
+                around: self.drive.around(&pending, unsent),
+                items: table.uploading.values().flatten().cloned().collect(),
+                any,
+            };
+            let around = |folder: &DriveItemId| self.drive.around(&pending, [folder.clone()]);
+            let queued = pending.next(&uploads, around)?.clone();
             pending.sending.insert(queued.seq);
             queued
         };
@@ -222,9 +273,7 @@ where
         if self.tokens.refused(account, &result) {
             result = self.send(account, &queued).await;
         }
-        if result.is_err() {
-            self.drive.pending().sending.remove(&queued.seq);
-        }
+        self.drive.pending().sending.remove(&queued.seq);
         Some(result)
     }
 
@@ -232,60 +281,242 @@ where
         &self,
         account: &Account,
         queued: &QueuedChange,
-    ) -> Result<Option<Undone>, AppError> {
+    ) -> Result<Vec<Undone>, AppError> {
         let token = self.tokens.access_token(account).await?;
         let error = match self.drive.perform(&token, queued).await {
-            Ok(now) => return Ok(self.settle(queued, now, None)),
+            Ok(now) => {
+                self.settle(queued, now)?;
+                return Ok(Vec::new());
+            }
             Err(e) if e.is_unreachable() || e.is_unauthorized() => return Err(AppError::Drive(e)),
             Err(e) => AppError::Drive(e),
         };
-        // Refused: shown as it is in Drive again.
-        let now = match self
-            .drive
-            .inner()
-            .0
-            .item_and_trashed(&token, &queued.id)
-            .await
-        {
-            Ok((item, false)) => ItemChange::Changed(item),
-            Err(e) if e.is_unreachable() || e.is_unauthorized() => return Err(AppError::Drive(e)),
-            Ok((_, true)) | Err(_) => ItemChange::Removed(queued.id.clone()),
+        // Refused: shown as it is in Drive again. If that is not known, the
+        // change is tried again later.
+        let now = self.look(&token, &queued.id).await?;
+        let mut undone = Vec::new();
+        if let ItemChange::Changed(item) = &now {
+            undone = self.keep_folders_around(&token, item).await?;
+        }
+        let name = match (&queued.change, &now) {
+            (LocalChange::CreateFolder { name, .. }, _) => name.clone(),
+            (_, ItemChange::Changed(item)) => item.name.clone(),
+            (LocalChange::Move { name, .. }, _) => name.clone().unwrap_or_default(),
+            _ => String::new(),
         };
-        Ok(self.settle(queued, now, Some(error)))
+        self.settle(queued, now)?;
+        undone.push(Undone { name, error });
+        Ok(undone)
     }
 
-    fn settle(
+    /// Undoes trashing the folders `item` is still in, though it was moved out
+    /// of them here: it was not to go with them.
+    async fn keep_folders_around(
         &self,
-        queued: &QueuedChange,
-        now: ItemChange,
-        error: Option<AppError>,
-    ) -> Option<Undone> {
-        let undone = error.map(|error| Undone {
-            name: match (&queued.change, &now) {
-                (LocalChange::CreateFolder { name, .. }, _) => name.clone(),
-                (_, ItemChange::Changed(item)) => item.name.clone(),
-                (LocalChange::Move { name, .. }, _) => name.clone().unwrap_or_default(),
-                _ => String::new(),
-            },
-            error,
-        });
-        let mut pending = self.drive.pending();
-        pending.queue.retain(|q| q.seq != queued.seq);
-        pending.sending.remove(&queued.seq);
-        let folders = self.drive.confirm(&mut pending, now, Some(queued.seq));
-        drop(pending);
+        token: &AccessToken,
+        item: &DriveItem,
+    ) -> Result<Vec<Undone>, AppError> {
+        let folders: Vec<QueuedChange> = {
+            let pending = self.drive.pending();
+            let around = self.drive.around(&pending, item.parents.clone());
+            let trashed = pending.queue.iter();
+            trashed
+                .filter(|q| discards(q) && around.contains(&q.id))
+                .cloned()
+                .collect()
+        };
+        let mut undone = Vec::new();
+        for folder in folders {
+            let now = self.look(token, &folder.id).await?;
+            if let ItemChange::Changed(folder) = &now {
+                undone.push(Undone {
+                    name: folder.name.clone(),
+                    error: AppError::Drive(PortError::new(format!("“{}” is in it", item.name))),
+                });
+            }
+            self.settle(&folder, now)?;
+        }
+        Ok(undone)
+    }
+
+    async fn look(&self, token: &AccessToken, id: &DriveItemId) -> Result<ItemChange, AppError> {
+        match self.drive.look(token, id).await {
+            Ok((item, Trashed::No)) => Ok(ItemChange::Changed(item)),
+            Ok(_) => Ok(ItemChange::Removed(id.clone())),
+            Err(e) if e.is_not_found() => Ok(ItemChange::Removed(id.clone())),
+            Err(e) => Err(AppError::Drive(e)),
+        }
+    }
+
+    /// Takes a change off the queue; the item is `now` like that in Drive.
+    /// If that cannot be saved, it stays queued.
+    fn settle(&self, queued: &QueuedChange, now: ItemChange) -> Result<(), AppError> {
+        let folders = {
+            let mut pending = self.drive.pending();
+            self.drive
+                .take_off(&mut pending, queued.seq, |pending| pending.confirm(now))
+                .map_err(AppError::Storage)?
+        };
         self.state.index_changed(&IndexUpdate {
             folders,
             ..IndexUpdate::default()
         });
-        undone
+        Ok(())
     }
 }
 
-impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
+impl<D: DriveService> IndexedDrive<D> {
     /// How many changes are not in Drive yet.
     pub fn queued(&self) -> usize {
         self.pending().queue.len()
+    }
+
+    /// Whether a change to an item is being sent.
+    pub(super) fn is_sending(&self, id: &DriveItemId) -> bool {
+        let pending = self.pending();
+        let mut queue = pending.queue.iter();
+        queue.any(|q| q.id == *id && pending.sending.contains(&q.seq))
+    }
+
+    /// Which of these files and folders are not in Drive yet, or still in its
+    /// trash, as far as they or a folder around them were created, restored or
+    /// moved here.
+    pub(super) fn not_there_yet(
+        &self,
+        items: impl IntoIterator<Item = DriveItemId>,
+    ) -> HashSet<DriveItemId> {
+        let pending = self.pending();
+        let changes = pending.queue.iter();
+        let coming: HashSet<_> = changes
+            .filter(|q| {
+                moves_folder(q)
+                    || matches!(
+                        q.change,
+                        LocalChange::CreateFolder { .. } | LocalChange::Restore
+                    )
+            })
+            .map(|q| q.id.clone())
+            .collect();
+        if coming.is_empty() {
+            return coming;
+        }
+        items
+            .into_iter()
+            .filter(|item| !self.around(&pending, [item.clone()]).is_disjoint(&coming))
+            .collect()
+    }
+
+    /// Tells that `version` of a file is this computer's, in Drive or on its
+    /// way there: deleting it here means that one, too.
+    pub(super) fn add_ours(&self, id: &DriveItemId, version: String) {
+        let mut pending = self.pending();
+        pending.ours.entry(id.clone()).or_default().insert(version);
+    }
+
+    /// Changes an item here, and later in Drive: it is on disk when this
+    /// returns. `from`: the folder it is in, if the caller knows it better
+    /// than the index. Returns how it is now; `None` if it is gone.
+    pub(super) fn queue(
+        &self,
+        id: &DriveItemId,
+        from: Option<&DriveItemId>,
+        mut change: LocalChange,
+    ) -> Result<Option<DriveItem>, PortError> {
+        let (index, account) = self.index();
+        let mut pending = self.pending();
+        let mut item = index.item(account, id)?;
+        let mut there = item.is_some();
+        if item.is_none() {
+            item = pending.last_seen.get(id).cloned();
+        }
+        if let LocalChange::Trash { versions } = &mut change
+            && !versions.is_empty()
+        {
+            versions.extend(pending.ours.get(id).into_iter().flatten().cloned());
+        }
+        let from = from.or_else(|| item.as_ref()?.parents.first()).cloned();
+        let mut queued = QueuedChange {
+            seq: 0,
+            id: id.clone(),
+            from,
+            folder: false,
+            change,
+        };
+        make(&queued, &mut item, &mut there);
+        queued.folder = item.as_ref().is_some_and(|i| i.kind == ItemKind::Folder);
+        let now = pending.shown(id.clone(), item, there);
+        queued.seq = index.queue(account, &queued, &now)?;
+        self.changed();
+        pending.queue.push(queued);
+        Ok(match now {
+            ItemChange::Changed(item) => Some(item),
+            ItemChange::Removed(_) => None,
+        })
+    }
+
+    /// Takes an item out of the trash; `None` if it was not trashed here. What
+    /// was inside a folder is still in the index, which only lost the folder.
+    pub(super) fn restore(&self, id: &DriveItemId) -> Result<Option<DriveItem>, PortError> {
+        {
+            let mut pending = self.pending();
+            let Some(item) = pending.last_seen.get(id).cloned() else {
+                return Ok(None);
+            };
+            // Not even trashed in Drive yet: then it does not have to be.
+            let discarded = pending.discarded(id).map(|(_, q)| q.seq);
+            if let Some(seq) = discarded.filter(|seq| !pending.sending.contains(seq)) {
+                let there = ItemChange::Changed(item.clone());
+                self.take_off(&mut pending, seq, |_| there)?;
+                return Ok(Some(item));
+            }
+        }
+        self.queue(id, None, LocalChange::Restore)
+    }
+
+    /// Takes a change off the queue and records how the item is `shown` then:
+    /// both or neither. Returns the folders whose content changed.
+    fn take_off(
+        &self,
+        pending: &mut Pending,
+        seq: i64,
+        shown: impl FnOnce(&mut Pending) -> ItemChange,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        let (index, account) = self.index();
+        let Some(at) = pending.queue.iter().position(|q| q.seq == seq) else {
+            return Ok(Vec::new());
+        };
+        let queued = pending.queue.remove(at);
+        let shown = shown(pending);
+        let settled = index.settle(account, seq, &shown);
+        self.changed();
+        if settled.is_err() {
+            pending.queue.insert(at, queued);
+        }
+        settled
+    }
+
+    /// Makes a change in Drive without queueing it, before there is an index.
+    /// Returns as [`queue`](Self::queue) does.
+    pub(super) async fn change_now(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        from: Option<&DriveItemId>,
+        change: LocalChange,
+    ) -> Result<Option<DriveItem>, PortError> {
+        let change = QueuedChange {
+            seq: 0,
+            id: id.clone(),
+            from: from.cloned(),
+            folder: false,
+            change,
+        };
+        let now = self.perform(token, &change).await?;
+        self.record(now.clone());
+        Ok(match now {
+            ItemChange::Changed(item) => Some(item),
+            ItemChange::Removed(_) => None,
+        })
     }
 
     /// Makes a change in Drive, and returns how the item is there then.
@@ -294,7 +525,7 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
         token: &AccessToken,
         queued: &QueuedChange,
     ) -> Result<ItemChange, PortError> {
-        let (drive, id) = (self.inner().0, &queued.id);
+        let (drive, id) = (self.google(), &queued.id);
         let removed = || ItemChange::Removed(id.clone());
         if let LocalChange::CreateFolder { parent, name } = &queued.change {
             let parent = match self.is_there(parent)? {
@@ -306,105 +537,200 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
                 Ok(item) => Ok(ItemChange::Changed(item)),
                 Err(e) if e.is_unreachable() || e.is_unauthorized() => Err(e),
                 // Created before, and only the answer got lost?
-                Err(e) => match drive.item_and_trashed(token, id).await {
-                    Ok((item, false)) => Ok(ItemChange::Changed(item)),
-                    Ok((_, true)) => Ok(removed()),
+                Err(e) => match self.look(token, id).await {
+                    Ok((item, Trashed::No)) => Ok(ItemChange::Changed(item)),
+                    // Where the folder around it was deleted elsewhere since.
+                    Ok((item, Trashed::WithFolder)) if !item.parents.contains(&parent) => {
+                        let out_of = item.parents.first();
+                        let moved = drive.move_item(token, id, out_of, Some(&parent), name);
+                        Ok(ItemChange::Changed(moved.await?))
+                    }
+                    Ok(_) => Ok(removed()),
                     Err(_) => Err(e),
                 },
             };
         }
-        let (item, trashed) = match drive.item_and_trashed(token, id).await {
+        let (item, trashed) = match self.look(token, id).await {
             // Deleted elsewhere, for good.
             Err(e) if e.is_not_found() => return Ok(removed()),
             found => found?,
         };
         match &queued.change {
             LocalChange::CreateFolder { .. } => unreachable!("above"),
-            LocalChange::Move { .. } if trashed => Ok(removed()),
             LocalChange::Move { to, name } => {
-                let from = item.parents.first();
-                let to = to.as_ref().or(from);
-                let (Some(from), Some(to)) = (from.or(to), to) else {
-                    return Err(PortError::new("it is in no folder"));
-                };
+                let to = to.as_ref().filter(|to| !item.parents.contains(to));
+                // What was deleted elsewhere stays so, unless only the folder
+                // was that this takes it out of.
+                if trashed == Trashed::Itself || (trashed == Trashed::WithFolder && to.is_none()) {
+                    return Ok(removed());
+                }
                 let name = name.as_ref().unwrap_or(&item.name);
-                if from == to && *name == item.name {
+                if to.is_none() && *name == item.name {
                     return Ok(ItemChange::Changed(item));
                 }
-                if from != to && !self.is_there(to)? {
-                    return Err(PortError::new("the folder it was moved to is gone"));
+                if let Some(to) = to
+                    && !self.takes_items(token, to).await?
+                {
+                    return Err(PortError::not_found("the folder it goes to is gone"));
                 }
-                let moved = drive.move_item(token, id, from, to, name).await?;
-                Ok(ItemChange::Changed(moved))
+                let moved = drive.move_item(token, id, queued.out_of(&item), to, name);
+                Ok(ItemChange::Changed(moved.await?))
             }
-            LocalChange::Trash { .. } if trashed => Ok(removed()),
-            LocalChange::Trash { version } => {
-                let current = version_of(&item);
-                let changed = version.as_ref().is_some_and(|v| *v != current);
-                if changed && !self.pending().ours.contains(&(id.clone(), current)) {
-                    // Edited elsewhere after it was deleted here.
-                    return Ok(ItemChange::Changed(item));
-                }
-                drive.trash(token, id).await?;
+            LocalChange::Trash { .. } | LocalChange::RemoveFolder if trashed != Trashed::No => {
                 Ok(removed())
             }
-            LocalChange::RemoveFromMyDrive { parent } => {
-                if !trashed && item.parents.contains(parent) {
-                    drive.remove_from_my_drive(token, id, parent).await?;
+            LocalChange::Trash { versions }
+                if !versions.is_empty() && !self.is_ours(&item, versions) =>
+            {
+                // Edited elsewhere after it was deleted here.
+                Ok(ItemChange::Changed(item))
+            }
+            // Something was put there meanwhile. Not what was there, but is
+            // not shown here.
+            LocalChange::RemoveFolder
+                if drive
+                    .children(token, id)
+                    .await?
+                    .iter()
+                    .any(|i| content_of(i).is_some()) =>
+            {
+                Ok(ItemChange::Changed(item))
+            }
+            LocalChange::Trash { .. } | LocalChange::RemoveFolder => {
+                if item.capabilities.trash || !item.capabilities.remove_from_my_drive {
+                    drive.trash(token, id).await?;
+                } else if let Some(from) = queued.out_of(&item) {
+                    // Someone else's.
+                    drive.remove_from_my_drive(token, id, from).await?;
                 }
                 Ok(removed())
             }
-            LocalChange::Restore if trashed => {
-                Ok(ItemChange::Changed(drive.restore(token, id).await?))
+            LocalChange::Restore => {
+                let mut item = item;
+                if trashed == Trashed::Itself {
+                    item = drive.restore(token, id).await?;
+                }
+                if item.parents.is_empty() && queued.from.is_some() {
+                    let back = queued.from.as_ref();
+                    item = drive.move_item(token, id, None, back, &item.name).await?;
+                }
+                Ok(ItemChange::Changed(item))
             }
-            LocalChange::Restore => Ok(ItemChange::Changed(item)),
+        }
+    }
+
+    /// How an item is in Drive. Takes nothing for trashed of which Drive only
+    /// has yet to notice that it is not any more.
+    pub(super) async fn look(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+    ) -> Result<(DriveItem, Trashed), PortError> {
+        let (item, trashed) = self.google().look(token, id).await?;
+        let mut above = item.parents.first().cloned();
+        let mut at = trashed;
+        while let Some(folder) = above.filter(|_| at == Trashed::WithFolder) {
+            (above, at) = match self.google().look(token, &folder).await {
+                Ok((folder, trashed)) => (folder.parents.into_iter().next(), trashed),
+                // Out of sight: then Drive's word is all there is.
+                Err(e) if e.is_not_found() => break,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok(match at {
+            Trashed::No => (item, Trashed::No),
+            _ => (item, trashed),
+        })
+    }
+
+    fn is_ours(&self, item: &DriveItem, versions: &[String]) -> bool {
+        let version = version_of(item);
+        let pending = self.pending();
+        versions.contains(&version)
+            || pending
+                .ours
+                .get(&item.id)
+                .is_some_and(|ours| ours.contains(&version))
+    }
+
+    /// Whether something can be moved into a folder. Drive also accepts that
+    /// for one in the trash, where it would be gone.
+    async fn takes_items(
+        &self,
+        token: &AccessToken,
+        folder: &DriveItemId,
+    ) -> Result<bool, PortError> {
+        let drives = self.drives(token).await?;
+        if drives.iter().any(|d| d.root == *folder) {
+            return Ok(true);
+        }
+        if !self.is_there(folder)? {
+            return Ok(false);
+        }
+        match self.look(token, folder).await {
+            Ok((_, trashed)) => Ok(trashed == Trashed::No),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
     /// Whether a folder is in Drive and not in the trash, nor any above it,
     /// as far as the index knows. One that is only about to be trashed is.
-    fn is_there(&self, folder: &DriveItemId) -> Result<bool, PortError> {
-        let (_, index, account) = self.inner();
-        let drives = index.drives(account)?;
-        let mut at = folder.clone();
-        // Bounded, in case of a loop.
-        for _ in 0..256 {
-            if drives.iter().any(|d| d.root == at) || self.pending().trashes(&at) {
-                return Ok(true);
-            }
-            let parent = index.item(account, &at)?;
-            match parent.and_then(|item| item.parents.into_iter().next()) {
-                Some(parent) => at = parent,
-                None => return Ok(false),
-            }
-        }
-        Ok(false)
+    pub(super) fn is_there(&self, folder: &DriveItemId) -> Result<bool, PortError> {
+        let Some(drives) = self.known_drives() else {
+            return Ok(true);
+        };
+        let around = self.around(&self.pending(), [folder.clone()]);
+        Ok(drives.iter().any(|d| around.contains(&d.root)))
     }
 
-    /// Whether `id` is `folder`, or in it at any depth.
-    fn is_inside(&self, id: &DriveItemId, folder: &DriveItemId) -> bool {
-        let (_, index, account) = self.inner();
-        let mut at = Some(id.clone());
-        // Bounded, in case of a loop.
-        for _ in 0..256 {
-            match at {
-                Some(at) if at == *folder => return true,
-                Some(id) => {
-                    let item = index.item(account, &id).ok().flatten();
-                    at = item.and_then(|item| item.parents.into_iter().next());
-                }
-                None => return false,
+    /// Items and all folders around them, up to the drives they are in, also
+    /// through folders that are only about to be trashed.
+    fn around(
+        &self,
+        pending: &Pending,
+        items: impl IntoIterator<Item = DriveItemId>,
+    ) -> HashSet<DriveItemId> {
+        let (index, account) = self.index();
+        let mut around = HashSet::new();
+        for item in items {
+            let mut at = Some(item);
+            while let Some(id) = at.filter(|id| !around.contains(id)) {
+                let known = index.item(account, &id).ok().flatten();
+                at = match known {
+                    Some(item) => item.parents.into_iter().next(),
+                    None => pending.discarded(&id).and_then(|(_, q)| q.from.clone()),
+                };
+                around.insert(id);
             }
         }
-        false
+        around
     }
 
     fn my_drive(&self) -> Result<DriveItemId, PortError> {
-        let (_, index, account) = self.inner();
-        let drives = index.drives(account)?.into_iter();
+        let drives = self.known_drives().into_iter().flatten();
         drives
             .map(|drive| drive.root)
             .next()
             .ok_or_else(|| PortError::new("no My Drive"))
+    }
+}
+
+impl QueuedChange {
+    /// What must not be in the trash for this: the folder something goes to,
+    /// or what gets another name.
+    fn needs(&self) -> Option<&DriveItemId> {
+        match &self.change {
+            LocalChange::CreateFolder { parent, .. } => Some(parent),
+            LocalChange::Move { to, .. } => to.as_ref().or(Some(&self.id)),
+            _ => None,
+        }
+    }
+
+    /// Which of the folders an item is in, in Drive, this takes it out of: the
+    /// one it was in here, or another if it was moved elsewhere meanwhile.
+    fn out_of<'i>(&self, item: &'i DriveItem) -> Option<&'i DriveItemId> {
+        let same = |parent: &&DriveItemId| Some(*parent) == self.from.as_ref();
+        item.parents.iter().find(same).or(item.parents.first())
     }
 }

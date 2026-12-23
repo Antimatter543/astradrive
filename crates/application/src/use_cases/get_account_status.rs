@@ -7,20 +7,23 @@ use crate::{AppError, TokenProvider};
 
 /// Fetches an account's current details (including storage quota) from Google
 /// Drive, and updates the stored account if its email or name changed.
-pub struct GetAccountStatus<'a, A, C, D, R> {
+pub struct GetAccountStatus<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
-    accounts: &'a R,
+    accounts: &'a dyn AccountRepository,
 }
 
-impl<'a, A, C, D, R> GetAccountStatus<'a, A, C, D, R>
+impl<'a, A, C, D> GetAccountStatus<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    R: AccountRepository,
 {
-    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a D, accounts: &'a R) -> Self {
+    pub fn new(
+        tokens: &'a TokenProvider<A, C>,
+        drive: &'a D,
+        accounts: &'a dyn AccountRepository,
+    ) -> Self {
         Self {
             tokens,
             drive,

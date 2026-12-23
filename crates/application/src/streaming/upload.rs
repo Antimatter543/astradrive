@@ -26,13 +26,13 @@ use astradrive_domain::{DriveItem, DriveItemId, DriveKind, ItemKind};
 use md5::{Digest, Md5};
 
 use super::{
-    Content, IndexUpdate, Node, NodeId, Staging, StreamError, StreamState, StreamingDrive,
+    Content, IndexUpdate, Node, NodeId, Staging, StreamError, StreamState, StreamingDrive, Table,
     content_of, hex, version_of,
 };
 use crate::AppError;
 use crate::ports::{
-    AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, FileReader,
-    PortError, SettingsRepository, StagedFile, StagedTarget, StagingArea, UploadTarget,
+    AccessToken, Authenticator, BlockKey, CredentialStore, DriveService, FileReader, ItemChange,
+    LocalChange, PortError, StagedFile, StagedTarget, StagingArea, Trashed, UploadTarget,
 };
 
 /// How long a folder found usable is not asked about again: many files
@@ -65,13 +65,20 @@ pub enum Uploads {
     Large,
 }
 
+/// A staged file to upload.
+#[derive(Debug)]
+pub struct ReadyUpload {
+    key: String,
+    pub name: String,
+}
+
 type WhenWhole<'a> = Box<dyn FnOnce(String) -> BoxFuture<'a, Result<(), PortError>> + Send + 'a>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Reads a staged file for uploading, and tells its MD5 to `when_whole`
 /// before handing over the last piece.
-struct StagedReader<'a, G> {
-    staging: &'a G,
+struct StagedReader<'a> {
+    staging: &'a dyn StagingArea,
     key: &'a str,
     offset: u64,
     len: u64,
@@ -80,7 +87,7 @@ struct StagedReader<'a, G> {
     when_whole: Option<WhenWhole<'a>>,
 }
 
-impl<G: StagingArea> StagedReader<'_, G> {
+impl StagedReader<'_> {
     async fn ended(&mut self) -> Result<(), PortError> {
         if self.offset == self.len
             && let Some(when_whole) = self.when_whole.take()
@@ -93,7 +100,7 @@ impl<G: StagingArea> StagedReader<'_, G> {
     }
 }
 
-impl<G: StagingArea> FileReader for StagedReader<'_, G> {
+impl FileReader for StagedReader<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, PortError> {
         // Never past `len`: it may be growing.
         let left = usize::try_from(self.len - self.offset).unwrap_or(usize::MAX);
@@ -123,45 +130,45 @@ impl Drop for UploadClaim<'_> {
     }
 }
 
+/// The item in Drive a file goes to, if that is settled.
+fn in_drive(target: &StagedTarget) -> Option<&DriveItemId> {
+    match target {
+        StagedTarget::Existing { id, .. } => Some(id),
+        StagedTarget::New { id, .. } => id.as_ref(),
+    }
+}
+
 /// What is left to do for a staged file, given what Drive has.
 enum Next {
     Send(StagedFile),
     /// Drive has this very content: an earlier attempt's answer got lost.
     AlreadyThere(StagedFile, DriveItem),
-    /// Deleted here meanwhile.
+    /// Deleted here meanwhile, or to be tried again later.
     Gone,
 }
 
-impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
+impl<A, C, D> StreamingDrive<'_, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    G: StagingArea,
 {
-    /// Uploads staged files with changes not in Drive yet, smallest first:
-    /// edits of existing files, new files left unchanged for
-    /// `new_file_quiet`, and files still open (or never closed) left
-    /// unchanged for `open_quiet`. A file whose upload fails waits, longer
-    /// each time; without a connection, all of them wait for
-    /// `offline_backoff` after the first one fails.
-    pub async fn upload_pending(
-        &self,
-        which: Uploads,
-    ) -> Vec<(String, Result<UploadOutcome, AppError>)> {
+    /// The staged files with changes not in Drive yet that can be uploaded
+    /// now, with [`upload_ready`](Self::upload_ready), smallest first: edits
+    /// of existing files, new files left unchanged for `new_file_quiet`, and
+    /// files still open (or never closed) left unchanged for `open_quiet`. A
+    /// file whose upload fails waits, longer each time; without a connection,
+    /// all of them wait for `offline_backoff` after the first one fails.
+    pub fn ready_uploads(&self, which: Uploads) -> Vec<ReadyUpload> {
         let config = self.state.config;
+        let not_there_yet = self.drive.not_there_yet(self.state.unsent());
         let mut ready: Vec<(u64, String, String)> = {
             let table = self.state.table();
             table
                 .staged
                 .values()
                 .filter(|s| s.dirty() && !is_ignored(&s.file.name))
-                .filter(|s| match &s.file.target {
-                    StagedTarget::New { parent, .. } => !self.drive.awaits_creation(parent),
-                    StagedTarget::Existing { .. } => true,
-                })
+                .filter(|s| !not_there_yet.contains(s.place()))
                 .filter(|s| match which {
                     Uploads::All => true,
                     Uploads::Small => s.len < LARGE_FILE,
@@ -185,29 +192,54 @@ where
                 .collect()
         };
         ready.sort();
-        let mut results = Vec::new();
-        for (_, key, name) in ready {
-            let result = self.upload(&key).await;
-            let unreachable = matches!(&result, Err(e) if e.is_unreachable());
-            let signed_out = matches!(&result, Err(AppError::SignInExpired(_)));
-            results.push((name, result));
-            // The others would fail alike, each after its own timeout. But
-            // one upload may also break off by itself, every time: that must
-            // not hold back the others.
-            if signed_out || (unreachable && !self.reachable().await) {
-                let wait = if signed_out {
-                    config.retry_backoff
-                } else {
-                    config.offline_backoff
-                };
-                for staging in self.state.table().staged.values_mut() {
-                    staging.retry_after = Some(Instant::now() + wait);
-                    staging.attempts = 0;
-                }
-                break;
+        let ready = ready.into_iter();
+        ready
+            .map(|(_, key, name)| ReadyUpload { key, name })
+            .collect()
+    }
+
+    /// Uploads one of them; several may be at once. `None` if it is to wait
+    /// after all: another one just found that there is no connection.
+    pub async fn upload_ready(
+        &self,
+        file: &ReadyUpload,
+    ) -> Option<Result<UploadOutcome, AppError>> {
+        let waits = |s: &Staging| s.retry_after.is_some_and(|at| Instant::now() < at);
+        if self.state.table().staged.get(&file.key).is_none_or(waits) {
+            return None;
+        }
+        let result = self.upload(&file.key).await;
+        let unreachable = matches!(&result, Err(e) if e.is_unreachable());
+        let signed_out = matches!(&result, Err(AppError::SignInExpired(_)));
+        // The others would fail alike, each after its own timeout. But one
+        // upload may also break off by itself, every time: that must not hold
+        // back the others.
+        if signed_out || (unreachable && !self.reachable().await) {
+            let config = self.state.config;
+            let wait = match signed_out {
+                true => config.retry_backoff,
+                false => config.offline_backoff,
+            };
+            for staging in self.state.table().staged.values_mut() {
+                staging.retry_after = Some(Instant::now() + wait);
+                staging.attempts = 0;
             }
-            if unreachable && let Some(staging) = self.state.table().staged.get_mut(&key) {
-                staging.failed = staging.attempts >= TELL_AFTER;
+        } else if unreachable && let Some(staging) = self.state.table().staged.get_mut(&file.key) {
+            staging.failed = staging.attempts >= TELL_AFTER;
+        }
+        Some(result)
+    }
+
+    /// Uploads all that are ready, one after the other.
+    #[cfg(test)]
+    pub(super) async fn upload_pending(
+        &self,
+        which: Uploads,
+    ) -> Vec<(String, Result<UploadOutcome, AppError>)> {
+        let mut results = Vec::new();
+        for file in self.ready_uploads(which) {
+            if let Some(result) = self.upload_ready(&file).await {
+                results.push((file.name, result));
             }
         }
         results
@@ -218,7 +250,7 @@ where
         let Ok(token) = self.tokens.access_token(self.account).await else {
             return false;
         };
-        !matches!(self.drive.changes_cursor(&token).await, Err(e) if e.is_unreachable())
+        !matches!(self.drive.google().changes_cursor(&token).await, Err(e) if e.is_unreachable())
     }
 
     pub(super) async fn upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
@@ -271,7 +303,7 @@ where
                         };
                         (next, item, len, intact)
                     }
-                    // It changed in Drive meanwhile: that settles anew where
+                    // It changed meanwhile, here or in Drive: that settles anew where
                     // this goes.
                     Ok(None) => match self.staged_file(key) {
                         Some(now) => {
@@ -303,7 +335,7 @@ where
                 // Deleted, or saved over an existing file (its content then
                 // goes there, next): what was just created must not stay.
                 (StagedTarget::New { .. }, None | Some(StagedTarget::Existing { .. })) => {
-                    self.trash_uploaded(&item.id).await?;
+                    self.discard(&item.id)?;
                     return nothing;
                 }
                 // Deleted, which trashed it already; or saved over by a file
@@ -327,7 +359,7 @@ where
                 // not arrive intact, another takes its place.
                 file = now;
                 if !intact {
-                    self.trash_uploaded(&item.id).await?;
+                    self.discard(&item.id)?;
                     let changed = self.record(key, true, |f| {
                         f.sent = None;
                         if let StagedTarget::New { id, .. } = &mut f.target {
@@ -341,8 +373,10 @@ where
                 }
                 continue;
             }
-            if now.trashed && intact && self.finish_trashing(key, generation, &item.id)? {
-                self.trash_uploaded(&item.id).await?;
+            if now.trashed
+                && intact
+                && self.finish_trashing(key, generation, &item.id, version_of(&item))?
+            {
                 return nothing;
             }
             if let Some(outcome) = self.finish_upload(key, generation, &item, len, intact, &now)? {
@@ -366,26 +400,34 @@ where
     /// Takes a staged file with changes not in Drive for uploading, unless
     /// it is uploading already or another upload updates the same Drive file:
     /// two uploads at once would race, and the older content could land last.
-    /// A file passed over stays pending, for `upload_pending` to pick up.
+    /// A file passed over stays pending, for the next round to pick up.
     fn claim_upload(&self, key: &str) -> Option<(StagedFile, u64, UploadClaim<'_>)> {
         let mut table = self.state.table();
         let staging = table.staged.get(key).filter(|s| s.dirty())?;
         let (file, generation) = (staging.file.clone(), staging.generation);
-        let drive_id = match &file.target {
-            StagedTarget::Existing { id, .. } => Some(id.clone()),
-            StagedTarget::New { .. } => None,
-        };
-        let busy = table.uploading.contains_key(key)
-            || (drive_id.is_some() && table.uploading.values().any(|other| *other == drive_id));
-        if busy {
+        if table.uploading.contains_key(key) || !self.claim_item(&mut table, key, &file) {
             return None;
         }
-        table.uploading.insert(key.to_owned(), drive_id);
         let claim = UploadClaim {
             state: self.state,
             key: key.to_owned(),
         };
         Some((file, generation, claim))
+    }
+
+    /// Has the Drive file a staged one goes to for itself, which changes when
+    /// its target does. Also not while a change to it is being sent: the older
+    /// of the two answers could be taken for the newer.
+    fn claim_item(&self, table: &mut Table, key: &str, file: &StagedFile) -> bool {
+        let id = in_drive(&file.target);
+        let mut others = table.uploading.iter().filter(|(other, _)| *other != key);
+        let taken =
+            |id| others.any(|(_, other)| other.as_ref() == Some(id)) || self.drive.is_sending(id);
+        if id.is_some_and(taken) {
+            return false;
+        }
+        table.uploading.insert(key.to_owned(), id.cloned());
+        true
     }
 
     /// Looks at what Drive has now, and settles where the file goes (see the
@@ -397,15 +439,19 @@ where
         mut file: StagedFile,
     ) -> Result<Next, AppError> {
         loop {
+            if !self.claim_item(&mut self.state.table(), key, &file) {
+                // Still pending.
+                return Ok(Next::Gone);
+            }
             let changed = match file.target.clone() {
                 StagedTarget::Existing { id, base_version } => {
-                    let found = self.drive.item_and_trashed(token, &id).await;
+                    let found = self.drive.look(token, &id).await;
                     let (name, parent, conflict) = match found {
-                        Ok((current, false)) => {
+                        Ok((current, Trashed::No)) => {
                             let version = version_of(&current);
                             let ours = file.sent.as_ref() == Some(&version);
                             if ours && self.staged_md5(key)? == version {
-                                self.drive.arrived(&current);
+                                self.drive.record(ItemChange::Changed(current.clone()));
                                 return Ok(Next::AlreadyThere(file, current));
                             }
                             if (ours || version == base_version)
@@ -413,6 +459,7 @@ where
                                 && !self.interrupted(key)
                             {
                                 if ours {
+                                    self.drive.record(ItemChange::Changed(current));
                                     self.record(key, true, |f| {
                                         f.sent = None;
                                         f.target = StagedTarget::Existing {
@@ -423,12 +470,12 @@ where
                                 }
                                 return Ok(self.staged_file(key).map_or(Next::Gone, Next::Send));
                             }
-                            let name = conflict_copy_name(&file.name, &self.conflict_label);
+                            let name = conflict_copy_name(&file.name, &(self.conflict_label)());
                             (name, current.parents.first().cloned(), true)
                         }
                         // Deleted elsewhere while edited here: the edit stays,
                         // as a new file.
-                        Ok((current, true)) => {
+                        Ok((current, _)) => {
                             (file.name.clone(), current.parents.first().cloned(), false)
                         }
                         Err(e) if e.is_not_found() => (file.name.clone(), None, false),
@@ -464,15 +511,21 @@ where
                 } if file.sent.is_some() => {
                     // Sent before, without an answer: did it arrive?
                     let sent = file.sent.clone().unwrap_or_default();
-                    match self.drive.item_and_trashed(token, &id).await {
-                        Ok((item, false)) => {
+                    match self.drive.look(token, &id).await {
+                        Ok((item, Trashed::No)) => {
                             let from = item.parents.first().unwrap_or(&parent);
                             if item.name != file.name || *from != parent {
                                 let (to, _) = self.usable_folder(token, &parent).await?;
+                                let follow = LocalChange::Move {
+                                    to: Some(to),
+                                    name: Some(file.name.clone()),
+                                };
                                 self.drive
-                                    .move_item(token, &id, from, &to, &file.name)
+                                    .change_now(token, &id, Some(from), follow)
                                     .await
                                     .map_err(AppError::Drive)?;
+                            } else {
+                                self.drive.record(ItemChange::Changed(item));
                             }
                             self.record(key, true, |f| {
                                 f.target = StagedTarget::Existing {
@@ -481,7 +534,7 @@ where
                                 };
                             })?
                         }
-                        Ok((_, true)) => self.record(key, true, |f| {
+                        Ok(_) => self.record(key, true, |f| {
                             f.target = StagedTarget::New { parent, id: None };
                             f.sent = None;
                         })?,
@@ -496,7 +549,7 @@ where
                     }
                     let id = match id {
                         Some(id) => id,
-                        None => self.new_id(token).await?,
+                        None => self.new_id().await?,
                     };
                     let changed = self.record(key, true, |f| {
                         // Unless it was moved here meanwhile.
@@ -534,7 +587,7 @@ where
         token: &AccessToken,
         folder: &DriveItemId,
     ) -> Result<(DriveItemId, Option<String>), AppError> {
-        if self.drive.awaits_creation(folder) {
+        if !self.drive.not_there_yet([folder.clone()]).is_empty() {
             return Err(AppError::Drive(PortError::unreachable(
                 "its folder is not in Drive yet",
             )));
@@ -550,8 +603,8 @@ where
             if drives.iter().any(|d| d.root == at) {
                 break;
             }
-            match self.drive.item_and_trashed(token, &at).await {
-                Ok((item, false)) if item.capabilities.edit => {
+            match self.drive.look(token, &at).await {
+                Ok((item, Trashed::No)) if item.capabilities.edit => {
                     let mut table = self.state.table();
                     table.usable_folders.insert(at.clone(), Instant::now());
                     let name = (at != *folder).then_some(item.name);
@@ -586,14 +639,16 @@ where
     }
 
     /// An id for a new item in Drive, asked for many at a time.
-    pub(super) async fn new_id(&self, token: &AccessToken) -> Result<DriveItemId, AppError> {
-        if let Some(id) = self.drive.known_new_id() {
+    pub(super) async fn new_id(&self) -> Result<DriveItemId, AppError> {
+        if let Some(id) = self.drive.spare_id() {
             return Ok(id);
         }
         if let Some(id) = self.state.table().reserved_ids.pop() {
             return Ok(id);
         }
-        let mut ids = self.drive.new_ids(token).await.map_err(AppError::Drive)?;
+        let token = self.tokens.access_token(self.account).await?;
+        let ids = self.drive.google().new_ids(&token).await;
+        let mut ids = ids.map_err(AppError::Drive)?;
         let id = ids
             .pop()
             .ok_or_else(|| AppError::Drive(PortError::new("no ids")))?;
@@ -637,15 +692,27 @@ where
                     if let StagedTarget::Existing { id, base_version } = &file.target
                         && started.elapsed() >= self.state.config.recheck_after
                     {
-                        let (now, trashed) = self.drive.item_and_trashed(token, id).await?;
-                        if trashed || version_of(&now) != *base_version {
+                        let (now, trashed) = self.drive.look(token, id).await?;
+                        if trashed != Trashed::No || version_of(&now) != *base_version {
                             clash.store(true, Ordering::Relaxed);
                             return Err(PortError::new("changed in Drive meanwhile"));
                         }
                     }
-                    self.record(key, true, |f| f.sent = Some(md5))
-                        .map(|_| ())
-                        .map_err(PortError::new)
+                    // Deleted or saved over another file meanwhile: then it
+                    // must not arrive.
+                    let mut wanted = false;
+                    self.record(key, true, |f| {
+                        wanted = in_drive(&f.target) == in_drive(&file.target);
+                        if wanted {
+                            f.sent = Some(md5);
+                        }
+                    })
+                    .map_err(PortError::new)?;
+                    if !wanted {
+                        clash.store(true, Ordering::Relaxed);
+                        return Err(PortError::new("changed here meanwhile"));
+                    }
+                    Ok(())
                 })
             })),
         };
@@ -711,25 +778,45 @@ where
         .map(|_| ())
     }
 
-    async fn trash_uploaded(&self, id: &DriveItemId) -> Result<(), AppError> {
-        let token = self.token_to_change().await?;
-        self.drive.trash(&token, id).await.map_err(AppError::Drive)
+    /// Trashes an item that is in Drive, or may be, though what it was for is
+    /// gone here.
+    pub(super) fn discard(&self, id: &DriveItemId) -> Result<(), AppError> {
+        let trash = LocalChange::Trash { versions: vec![] };
+        self.drive
+            .queue(id, None, trash)
+            .map(|_| ())
+            .map_err(AppError::Storage)
     }
 
-    /// Forgets a staged file in the trash whose content is in Drive now, to
-    /// be trashed there. `false`, and nothing done, if it was restored or
-    /// written to meanwhile.
-    fn finish_trashing(
+    /// Hands a staged file in the trash over to Drive's, once its content is
+    /// there. `false`, and nothing done, if it was restored or
+    /// written to meanwhile, or may still be.
+    pub(super) fn finish_trashing(
         &self,
         key: &str,
         generation: u64,
         id: &DriveItemId,
+        version: String,
     ) -> Result<bool, AppError> {
         let _details = self.state.details();
+        let done = |table: &Table| {
+            let trashed = |s: &Staging| s.file.trashed && s.generation == generation;
+            !table.is_open(key) && table.staged.get(key).is_some_and(trashed)
+        };
+        if !done(&self.state.table()) {
+            return Ok(false);
+        }
+        // First, so a crash in between does not bring it back.
+        let versions = vec![version];
+        self.drive
+            .queue(id, None, LocalChange::Trash { versions })
+            .map_err(AppError::Storage)?;
         {
             let mut table = self.state.table();
-            let done = |s: &Staging| s.file.trashed && s.generation == generation;
-            if table.is_open(key) || !table.staged.get(key).is_some_and(done) {
+            if !done(&table) {
+                // Opened again just now, for writing.
+                drop(table);
+                self.drive.restore(id).map_err(AppError::Storage)?;
                 return Ok(false);
             }
             for node in table.nodes_of_staged(key) {
@@ -789,7 +876,8 @@ where
             let file = staging.file.clone();
             table.retargeted(key, &before);
             drop(table);
-            if changed {
+            // In the trash, that must be known after a restart, too.
+            if changed || file.trashed {
                 self.staging.update(&file)
             } else {
                 self.staging.settle(key)
@@ -811,9 +899,7 @@ where
                     },
                 );
             }
-            for dir in table.dirs_of(node) {
-                table.invalidate(dir);
-            }
+            table.invalidate_around(node);
         }
         drop(table);
         self.staging.remove(key).map_err(AppError::Storage)?;

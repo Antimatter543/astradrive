@@ -7,18 +7,24 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use astradrive_application::ports::{BlockCache, BlockKey, PortError};
 use astradrive_domain::DriveItemId;
 
+/// How exactly the last use of each block is known.
+const USED_PRECISION: Duration = Duration::from_secs(60);
+
 pub struct DiskBlockCache {
     root: PathBuf,
     limit: AtomicU64,
-    /// Bytes on disk, kept up to date without rescanning.
+    /// Bytes on disk, kept up to date without rescanning. Not counted yet
+    /// until told what is `pinned`, before which nothing is evicted.
     used: AtomicU64,
     /// Only one eviction at a time.
     evicting: Mutex<()>,
@@ -77,11 +83,10 @@ impl DiskBlockCache {
     pub fn open(root: impl Into<PathBuf>, limit: u64) -> Result<Self, PortError> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(|e| error(&root, e))?;
-        let used = blocks(&root).iter().map(|(_, size, _)| size).sum();
         Ok(Self {
             root,
             limit: AtomicU64::new(limit),
-            used: AtomicU64::new(used),
+            used: AtomicU64::new(0),
             evicting: Mutex::new(()),
             pinned: Mutex::default(),
             pinned_bytes: AtomicU64::new(0),
@@ -121,9 +126,13 @@ impl DiskBlockCache {
     }
 
     fn evict(&self) {
-        let Ok(_guard) = self.evicting.try_lock() else {
-            return;
-        };
+        // One already running is enough.
+        if let Ok(evicting) = self.evicting.try_lock() {
+            self.evict_now(&evicting);
+        }
+    }
+
+    fn evict_now(&self, _evicting: &MutexGuard<'_, ()>) {
         let Some(pinned) = self.pinned.lock().ok().and_then(|p| p.clone()) else {
             return;
         };
@@ -161,18 +170,32 @@ impl DiskBlockCache {
 }
 
 impl BlockCache for DiskBlockCache {
-    fn get(&self, key: &BlockKey) -> Result<Option<Vec<u8>>, PortError> {
+    fn read(
+        &self,
+        key: &BlockKey,
+        len: u64,
+        part: Range<u64>,
+    ) -> Result<Option<Vec<u8>>, PortError> {
         let path = self.path(key);
-        match fs::read(&path) {
-            Ok(data) => {
-                // Mark as recently used; a failure only makes eviction less precise.
-                if let Ok(file) = fs::File::options().write(true).open(&path) {
-                    let _ = file.set_modified(SystemTime::now());
-                }
-                Ok(Some(data))
+        let read = || -> io::Result<Option<Vec<u8>>> {
+            let file = fs::File::open(&path)?;
+            let meta = file.metadata()?;
+            if meta.len() != len {
+                return Ok(None);
             }
+            let size = part.end.saturating_sub(part.start);
+            let mut data = vec![0; usize::try_from(size).unwrap_or(0)];
+            file.read_exact_at(&mut data, part.start)?;
+            // Mark as recently used; a failure only makes eviction less precise.
+            let used = meta.modified().ok().and_then(|at| at.elapsed().ok());
+            if used.is_none_or(|ago| ago > USED_PRECISION) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            Ok(Some(data))
+        };
+        match read() {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(error(&path, e)),
+            read => read.map_err(|e| error(&path, e)),
         }
     }
 
@@ -250,11 +273,13 @@ impl BlockCache for DiskBlockCache {
             .iter()
             .map(|(file, version)| self.version_dir(file, version))
             .collect();
+        // Not while an eviction runs that does not know of these yet.
+        let evicting = self.evicting.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(mut pinned) = self.pinned.lock() {
             *pinned = Some(dirs);
         }
         // Recount what is pinned, and trim if unpinning left too much.
-        self.evict();
+        self.evict_now(&evicting);
     }
 }
 
@@ -306,16 +331,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path(), 1 << 20).unwrap();
 
-        assert_eq!(cache.get(&key("a", 0)).unwrap(), None);
+        let read = |len, part| cache.read(&key("a", 0), len, part).unwrap();
+        assert_eq!(read(5, 0..5), None);
         cache.put(&key("a", 0), b"hello").unwrap();
-        assert_eq!(
-            cache.get(&key("a", 0)).unwrap().as_deref(),
-            Some(&b"hello"[..])
-        );
+        assert_eq!(read(5, 0..5).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(read(5, 1..3).as_deref(), Some(&b"el"[..]));
+        assert_eq!(read(6, 1..3), None, "cut off");
         assert_eq!(cache.used(), 5);
 
-        // Reopening finds what is on disk.
-        assert_eq!(DiskBlockCache::open(dir.path(), 1 << 20).unwrap().used(), 5);
+        // Reopening finds what is on disk, once told what to keep.
+        let reopened = DiskBlockCache::open(dir.path(), 1 << 20).unwrap();
+        reopened.pin(&[]);
+        assert_eq!(reopened.used(), 5);
     }
 
     #[test]
@@ -323,20 +350,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskBlockCache::open(dir.path(), 100).unwrap();
         cache.pin(&[]);
-        cache.put(&key("old", 0), &[0; 40]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        cache.put(&key("used", 0), &[0; 40]).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        for (name, minutes) in [("old", 20), ("used", 10)] {
+            cache.put(&key(name, 0), &[0; 40]).unwrap();
+            let file = fs::File::open(cache.path(&key(name, 0))).unwrap();
+            let used = SystemTime::now() - Duration::from_secs(60 * minutes);
+            file.set_modified(used).unwrap();
+        }
         // Reading "old" makes it the most recently used.
-        cache.get(&key("old", 0)).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        cache.read(&key("old", 0), 40, 0..1).unwrap();
 
         cache.put(&key("new", 0), &[0; 40]).unwrap();
 
         assert!(cache.used() <= 90, "{}", cache.used());
-        assert!(cache.get(&key("used", 0)).unwrap().is_none());
-        assert!(cache.get(&key("old", 0)).unwrap().is_some());
-        assert!(cache.get(&key("new", 0)).unwrap().is_some());
+        assert!(!has(&cache, &key("used", 0)));
+        assert!(has(&cache, &key("old", 0)) && has(&cache, &key("new", 0)));
     }
 
     #[test]

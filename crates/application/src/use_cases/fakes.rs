@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -14,7 +15,7 @@ use crate::ports::{
     AccessGrant, AccessToken, AccountRepository, Authenticator, AuthorizedTokens, BlockCache,
     BlockKey, ChangedItems, CredentialStore, DriveAccountInfo, DriveIndex, DriveService,
     FileReader, IndexStatus, ItemChange, PendingAuthorization, PortError, QueuedChange,
-    RefreshToken, SettingsRepository, StagedFile, StagingArea, UploadTarget,
+    RefreshToken, SettingsRepository, StagedFile, StagingArea, Trashed, UploadTarget,
 };
 
 #[derive(Default)]
@@ -227,6 +228,10 @@ pub struct FakeDrive {
     pub feed_lag: AtomicUsize,
     /// The access token is not accepted.
     pub expired: std::sync::atomic::AtomicBool,
+    /// Looking at an item works this many times more.
+    pub fail_looks_after: AtomicUsize,
+    /// Seed for random pauses before and after every request; 0: none.
+    pub jitter: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -243,6 +248,12 @@ struct DriveState {
     /// Trashed items, by the item the user trashed: everything hidden with it.
     bin: BTreeMap<DriveItemId, (SystemTime, Vec<DriveItem>)>,
     removed_from_my_drive: Vec<DriveItemId>,
+    /// How many times more items out of a trashed folder still say to be in
+    /// the trash, as they do for some seconds.
+    stale: BTreeMap<DriveItemId, usize>,
+    /// Restored along with a folder around them, also what was trashed before
+    /// it.
+    back_with_folder: HashSet<DriveItemId>,
     /// Shared drives: (root id, name).
     shared_drives: Vec<(DriveItemId, String)>,
     /// A shared drive was added since the change feed was last read.
@@ -339,6 +350,8 @@ impl FakeDrive {
             next_session_lag: AtomicUsize::new(0),
             feed_lag: AtomicUsize::new(0),
             expired: std::sync::atomic::AtomicBool::new(false),
+            fail_looks_after: AtomicUsize::new(usize::MAX),
+            jitter: AtomicUsize::new(0),
         }
     }
 
@@ -348,6 +361,43 @@ impl FakeDrive {
         state.version += 1;
         state.items.remove(&DriveItemId::new(id));
         state.bin.remove(&DriveItemId::new(id));
+    }
+
+    pub async fn pause(&self) {
+        let mut r = self.jitter.load(Ordering::Relaxed);
+        if r == 0 {
+            return;
+        }
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        self.jitter.store(r, Ordering::Relaxed);
+        for _ in 0..(r >> 9) % 6 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The user may no longer see a trashed folder: what was in it stays
+    /// trashed with it. `unparent`: and does not say what it was in.
+    pub fn lose_sight_of(&self, folder: &str, unparent: bool) {
+        let folder = DriveItemId::new(folder);
+        let mut state = self.state();
+        state.version += 1;
+        let (at, mut hidden) = state.bin.remove(&folder).unwrap();
+        hidden.retain(|i| i.id != folder);
+        if unparent {
+            for item in &mut hidden {
+                item.parents.retain(|p| *p != folder);
+            }
+        }
+        state.bin.insert(DriveItemId::new("unseen"), (at, hidden));
+    }
+
+    /// Puts an item in one more folder, as was possible until 2020.
+    pub fn also_in(&self, id: &str, folder: &str) {
+        let mut state = self.state();
+        let parents = &mut state.item_mut(id).parents;
+        parents.push(DriveItemId::new(folder));
     }
 
     /// Items in a folder.
@@ -395,6 +445,11 @@ impl FakeDrive {
     }
 
     pub fn with_item(self, parent: &str, id: &str, name: &str, kind: ItemKind) -> Self {
+        self.add_item(parent, id, name, kind);
+        self
+    }
+
+    pub fn add_item(&self, parent: &str, id: &str, name: &str, kind: ItemKind) {
         {
             let mut state = self.state();
             let modified = state.tick();
@@ -408,7 +463,6 @@ impl FakeDrive {
             };
             state.items.insert(item.id.clone(), item);
         }
-        self
     }
 
     pub fn with_folder(self, parent: &str, id: &str, name: &str) -> Self {
@@ -420,12 +474,15 @@ impl FakeDrive {
     }
 
     pub fn with_content(self, parent: &str, id: &str, name: &str, content: &str) -> Self {
-        let drive = self.with_item(parent, id, name, file_kind(content.as_bytes()));
-        drive
-            .state()
+        self.add_content(parent, id, name, content);
+        self
+    }
+
+    pub fn add_content(&self, parent: &str, id: &str, name: &str, content: &str) {
+        self.add_item(parent, id, name, file_kind(content.as_bytes()));
+        self.state()
             .contents
             .insert(DriveItemId::new(id), content.as_bytes().to_vec());
-        drive
     }
 
     pub fn set_content(&self, id: &str, content: &str) {
@@ -486,6 +543,10 @@ impl FakeDrive {
             .cloned()
     }
 
+    pub fn came_back_with_folder(&self, id: &DriveItemId) -> bool {
+        self.state().back_with_folder.contains(id)
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.state().items.contains_key(&DriveItemId::new(id))
     }
@@ -519,19 +580,12 @@ impl FakeDrive {
             Err(PortError::new("invalid access token"))
         }
     }
-
-    fn get(&self, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        self.state()
-            .items
-            .get(id)
-            .cloned()
-            .ok_or_else(|| PortError::not_found(format!("no item {id}")))
-    }
 }
 
 impl DriveService for FakeDrive {
     async fn account_info(&self, token: &AccessToken) -> Result<DriveAccountInfo, PortError> {
         self.check(token)?;
+        self.pause().await;
         Ok(DriveAccountInfo {
             account: self.account.clone(),
             quota: Self::QUOTA,
@@ -540,6 +594,7 @@ impl DriveService for FakeDrive {
 
     async fn drives(&self, token: &AccessToken) -> Result<Vec<Drive>, PortError> {
         self.check(token)?;
+        self.pause().await;
         let mut drives = vec![Drive {
             root: DriveItemId::new("root"),
             kind: DriveKind::MyDrive,
@@ -557,6 +612,7 @@ impl DriveService for FakeDrive {
         folder: &DriveItemId,
     ) -> Result<Vec<DriveItem>, PortError> {
         self.check(token)?;
+        self.pause().await;
         self.children_calls.fetch_add(1, Ordering::Relaxed);
         let children = {
             let state = self.state();
@@ -575,34 +631,21 @@ impl DriveService for FakeDrive {
         Ok(children)
     }
 
-    async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        self.check(token)?;
-        self.get(id)
-    }
-
-    async fn item_and_trashed(
+    async fn look(
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-    ) -> Result<(DriveItem, bool), PortError> {
+    ) -> Result<(DriveItem, Trashed), PortError> {
         self.check(token)?;
-        let binned = {
-            let state = self.state();
-            state
-                .bin
-                .values()
-                .flat_map(|(_, hidden)| hidden)
-                .find(|i| i.id == *id)
-                .cloned()
-        };
-        match (self.get(id), binned) {
-            (Err(_), Some(item)) => Ok((item, true)),
-            (item, _) => Ok((item?, false)),
-        }
+        self.pause().await;
+        let found = self.look_now(id);
+        self.pause().await;
+        found
     }
 
     async fn changes_cursor(&self, token: &AccessToken) -> Result<String, PortError> {
         self.check(token)?;
+        self.pause().await;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self.state().version.to_string())
     }
@@ -616,6 +659,7 @@ impl DriveService for FakeDrive {
         cursor: &str,
     ) -> Result<ChangedItems, PortError> {
         self.check(token)?;
+        self.pause().await;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
         let (changes, drives_changed, current) = {
             let mut state = self.state();
@@ -631,13 +675,14 @@ impl DriveService for FakeDrive {
                         .cloned()
                         .map(ItemChange::Changed),
                 );
+                changes.extend(state.bin.keys().cloned().map(ItemChange::Removed));
+                // What was in a trashed folder is not trashed by itself.
+                let hidden = state.bin.values().flat_map(|(_, hidden)| hidden);
                 changes.extend(
-                    state
-                        .bin
-                        .values()
-                        .flat_map(|(_, hidden)| hidden)
-                        .filter(|i| !state.items.contains_key(&i.id))
-                        .map(|i| ItemChange::Removed(i.id.clone())),
+                    hidden
+                        .filter(|i| !state.bin.contains_key(&i.id))
+                        .cloned()
+                        .map(ItemChange::Changed),
                 );
             }
             (changes, drives_changed, current)
@@ -658,6 +703,7 @@ impl DriveService for FakeDrive {
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
         self.check(token)?;
+        self.pause().await;
         let items = {
             let state = self.state();
             if state.failing.contains(&drive.root) {
@@ -683,26 +729,33 @@ impl DriveService for FakeDrive {
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        self.check(token)?;
-        let mut state = self.state();
-        if state.items.contains_key(id) || state.bin.contains_key(id) {
-            return Err(PortError::new("409: an item with this id exists"));
+        let result = async {
+            self.check(token)?;
+            self.pause().await;
+            let mut state = self.state();
+            let mut binned = state.bin.values().flat_map(|(_, hidden)| hidden);
+            if state.items.contains_key(id) || binned.any(|i| i.id == *id) {
+                return Err(PortError::new("409: an item with this id exists"));
+            }
+            if !state.items.contains_key(parent) && parent.as_str() != "root" {
+                return Err(PortError::not_found("no such folder"));
+            }
+            let modified = state.tick();
+            let item = DriveItem {
+                id: id.clone(),
+                name: name.into(),
+                kind: ItemKind::Folder,
+                modified,
+                parents: vec![parent.clone()],
+                capabilities: Capabilities::default(),
+            };
+            state.items.insert(item.id.clone(), item.clone());
+            drop(state);
+            self.answer(item)
         }
-        if !state.items.contains_key(parent) && parent.as_str() != "root" {
-            return Err(PortError::not_found("no such folder"));
-        }
-        let modified = state.tick();
-        let item = DriveItem {
-            id: id.clone(),
-            name: name.into(),
-            kind: ItemKind::Folder,
-            modified,
-            parents: vec![parent.clone()],
-            capabilities: Capabilities::default(),
-        };
-        state.items.insert(item.id.clone(), item.clone());
-        drop(state);
-        self.answer(item)
+        .await;
+        self.pause().await;
+        result
     }
 
     async fn upload<R: FileReader>(
@@ -714,6 +767,7 @@ impl DriveService for FakeDrive {
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
         self.check(token)?;
+        self.pause().await;
         if self.fail_uploads.load(Ordering::Relaxed) {
             return Err(PortError::new("offline"));
         }
@@ -785,9 +839,16 @@ impl DriveService for FakeDrive {
                 item
             }
             UploadTarget::Existing(id) => {
+                let state = &mut *state;
+                let hidden = state
+                    .bin
+                    .values_mut()
+                    .flat_map(|(_, h)| h)
+                    .find(|i| i.id == *id);
                 let item = state
                     .items
                     .get_mut(id)
+                    .or(hidden)
                     .ok_or_else(|| PortError::new("no such file"))?;
                 if !item.capabilities.edit {
                     return Err(PortError::new("read-only"));
@@ -806,6 +867,7 @@ impl DriveService for FakeDrive {
 
     async fn new_ids(&self, token: &AccessToken) -> Result<Vec<DriveItemId>, PortError> {
         self.check(token)?;
+        self.pause().await;
         let mut state = self.state();
         Ok((0..50).map(|_| state.new_id()).collect())
     }
@@ -814,48 +876,100 @@ impl DriveService for FakeDrive {
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-        from: &DriveItemId,
-        to: &DriveItemId,
+        from: Option<&DriveItemId>,
+        to: Option<&DriveItemId>,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        self.check(token)?;
-        let mut state = self.state();
-        let mut above = Some(to.clone());
-        while let Some(at) = above {
-            if at == *id {
-                return Err(PortError::new("403: a folder cannot be inside itself"));
+        let result = async {
+            self.check(token)?;
+            self.pause().await;
+            let mut state = self.state();
+            let state = &mut *state;
+            let mut above = to.cloned();
+            while let Some(at) = above {
+                if at == *id {
+                    return Err(PortError::new("403: a folder cannot be inside itself"));
+                }
+                let parent = state.items.get(&at).and_then(|i| i.parents.first());
+                above = parent.cloned();
             }
-            let parent = state.items.get(&at).and_then(|i| i.parents.first());
-            above = parent.cloned();
+            let in_bin = |id: &DriveItemId| {
+                let mut binned = state.bin.iter();
+                binned.find(|(_, (_, hidden))| hidden.iter().any(|i| i.id == *id))
+            };
+            // Drive takes it for one in the trash as well: gone with it.
+            let lost_in = to.and_then(in_bin).map(|(at, _)| at.clone());
+            if to.is_some_and(|to| !state.items.contains_key(to)) && lost_in.is_none() {
+                return Err(PortError::not_found("no such folder"));
+            }
+            // What is in a trashed folder can be moved out of it.
+            if to.is_some()
+                && let Some(at) = in_bin(id).map(|(at, _)| at.clone()).filter(|at| at != id)
+                && let Some((_, hidden)) = state.bin.get_mut(&at)
+            {
+                let mut out = vec![id.clone()];
+                while let Some(id) = out.pop() {
+                    out.extend(
+                        hidden
+                            .iter()
+                            .filter(|i| i.parents.contains(&id))
+                            .map(|i| i.id.clone()),
+                    );
+                    let item = hidden.extract_if(.., |i| i.id == id).next();
+                    state.stale.insert(id.clone(), 2);
+                    state.items.extend(item.map(|item| (id, item)));
+                }
+            }
+            state.version += 1;
+            let item = state
+                .items
+                .get_mut(id)
+                .ok_or_else(|| PortError::new("no such item"))?;
+            if from.is_some_and(|from| !item.parents.contains(from)) {
+                return Err(PortError::new("not in that folder"));
+            }
+            if let Some(to) = to {
+                item.parents.retain(|p| Some(p) != from);
+                item.parents.push(to.clone());
+            }
+            item.name = name.into();
+            let item = item.clone();
+            if let Some(at) = lost_in {
+                let mut lost = Vec::new();
+                state.collect(id, &mut lost);
+                if let Some((_, hidden)) = state.bin.get_mut(&at) {
+                    hidden.extend(lost);
+                }
+            }
+            self.answer(item)
         }
-        if to.as_str() != "root" && !state.items.contains_key(to) {
-            return Err(PortError::not_found("no such folder"));
-        }
-        state.version += 1;
-        let item = state
-            .items
-            .get_mut(id)
-            .ok_or_else(|| PortError::new("no such item"))?;
-        if !item.parents.contains(from) {
-            return Err(PortError::new("not in that folder"));
-        }
-        item.parents = vec![to.clone()];
-        item.name = name.into();
-        let item = item.clone();
-        drop(state);
-        self.answer(item)
+        .await;
+        self.pause().await;
+        result
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        self.check(token)?;
-        let mut state = self.state();
-        if !self.get_unlocked(&state, id)?.capabilities.trash {
-            return Err(PortError::new("not allowed"));
+        let result = async {
+            self.check(token)?;
+            self.pause().await;
+            let mut state = self.state();
+            // What is in the trash with its folder can be, but comes back with
+            // it all the same.
+            let mut hidden = state.bin.values().flat_map(|(_, hidden)| hidden);
+            if hidden.any(|i| i.id == *id) {
+                return Ok(());
+            }
+            if !self.get_unlocked(&state, id)?.capabilities.trash {
+                return Err(PortError::new("not allowed"));
+            }
+            state.version += 1;
+            state.hide(id);
+            state.trashed.push(id.clone());
+            Ok(())
         }
-        state.version += 1;
-        state.hide(id);
-        state.trashed.push(id.clone());
-        Ok(())
+        .await;
+        self.pause().await;
+        result
     }
 
     async fn download_range(
@@ -866,6 +980,7 @@ impl DriveService for FakeDrive {
         len: u64,
     ) -> Result<Vec<u8>, PortError> {
         self.check(token)?;
+        self.pause().await;
         self.range_calls.fetch_add(1, Ordering::Relaxed);
         let state = self.state();
         let content = state
@@ -883,6 +998,7 @@ impl DriveService for FakeDrive {
 
     async fn trashed_items(&self, token: &AccessToken) -> Result<Vec<TrashedItem>, PortError> {
         self.check(token)?;
+        self.pause().await;
         let state = self.state();
         Ok(state
             .bin
@@ -898,18 +1014,44 @@ impl DriveService for FakeDrive {
     }
 
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        self.check(token)?;
-        let mut state = self.state();
-        let (_, hidden) = state
-            .bin
-            .remove(id)
-            .ok_or_else(|| PortError::new("not in the trash"))?;
-        state.version += 1;
-        let restored = hidden.iter().find(|i| &i.id == id).cloned();
-        for item in hidden {
-            state.items.insert(item.id.clone(), item);
+        let result = async {
+            self.check(token)?;
+            self.pause().await;
+            let mut state = self.state();
+            let (_, hidden) = state
+                .bin
+                .remove(id)
+                .ok_or_else(|| PortError::new("not in the trash"))?;
+            state.version += 1;
+            let restored = hidden.iter().find(|i| &i.id == id).cloned();
+            let mut back = vec![hidden];
+            while let Some(hidden) = back.pop() {
+                for item in hidden {
+                    // Also what was trashed in it before.
+                    let before: Vec<_> = state
+                        .bin
+                        .iter()
+                        .filter(|(at, (_, hidden))| {
+                            let mut hidden = hidden.iter();
+                            hidden.any(|i| i.id == **at && i.parents.contains(&item.id))
+                        })
+                        .map(|(at, _)| at.clone())
+                        .collect();
+                    for at in before {
+                        back.extend(state.bin.remove(&at).map(|(_, hidden)| hidden));
+                    }
+                    if item.id != *id {
+                        state.back_with_folder.insert(item.id.clone());
+                        state.stale.insert(item.id.clone(), 2);
+                    }
+                    state.items.insert(item.id.clone(), item);
+                }
+            }
+            restored.ok_or_else(|| PortError::new("not in the trash"))
         }
-        restored.ok_or_else(|| PortError::new("not in the trash"))
+        .await;
+        self.pause().await;
+        result
     }
 
     async fn remove_from_my_drive(
@@ -918,20 +1060,65 @@ impl DriveService for FakeDrive {
         id: &DriveItemId,
         parent: &DriveItemId,
     ) -> Result<(), PortError> {
-        self.check(token)?;
-        let mut state = self.state();
-        state.version += 1;
-        let item = state
-            .items
-            .get_mut(id)
-            .ok_or_else(|| PortError::new("no such item"))?;
-        item.parents.retain(|p| p != parent);
-        state.removed_from_my_drive.push(id.clone());
-        Ok(())
+        let result = async {
+            self.check(token)?;
+            self.pause().await;
+            let mut state = self.state();
+            state.version += 1;
+            let item = state
+                .items
+                .get_mut(id)
+                .ok_or_else(|| PortError::new("no such item"))?;
+            item.parents.retain(|p| p != parent);
+            state.removed_from_my_drive.push(id.clone());
+            Ok(())
+        }
+        .await;
+        self.pause().await;
+        result
     }
 }
 
 impl FakeDrive {
+    fn look_now(&self, id: &DriveItemId) -> Result<(DriveItem, Trashed), PortError> {
+        let left = self.fail_looks_after.load(Ordering::Relaxed);
+        if left == 0 {
+            return Err(PortError::new("403: rate limit"));
+        }
+        self.fail_looks_after.fetch_sub(1, Ordering::Relaxed);
+        let mut state = self.state();
+        if let Some(item) = state.items.get(id).cloned() {
+            // As in Drive: restored itself, but a folder around it is still in the trash.
+            let mut above = item.parents.first().cloned();
+            while let Some(at) = above {
+                if state
+                    .bin
+                    .values()
+                    .any(|(_, h)| h.iter().any(|i| i.id == at))
+                {
+                    return Ok((item, Trashed::WithFolder));
+                }
+                above = state
+                    .items
+                    .get(&at)
+                    .and_then(|i| i.parents.first().cloned());
+            }
+            let stale = state.stale.get_mut(id).filter(|n| **n > 0);
+            return Ok(match stale.map(|n| *n -= 1) {
+                Some(()) => (item, Trashed::WithFolder),
+                None => (item, Trashed::No),
+            });
+        }
+        let mut hidden = state.bin.values().flat_map(|(_, hidden)| hidden);
+        let item = hidden.find(|i| i.id == *id).cloned();
+        let item = item.ok_or_else(|| PortError::not_found(format!("no item {id}")))?;
+        let trashed = match state.bin.contains_key(id) {
+            true => Trashed::Itself,
+            false => Trashed::WithFolder,
+        };
+        Ok((item, trashed))
+    }
+
     /// Unless it is to get lost.
     fn answer(&self, item: DriveItem) -> Result<DriveItem, PortError> {
         let lost = self
@@ -968,8 +1155,16 @@ pub fn account(id: &str, email: &str) -> Account {
 pub struct InMemoryBlocks(Mutex<HashMap<BlockKey, Vec<u8>>>);
 
 impl BlockCache for InMemoryBlocks {
-    fn get(&self, key: &BlockKey) -> Result<Option<Vec<u8>>, PortError> {
-        Ok(self.0.lock().unwrap().get(key).cloned())
+    fn read(
+        &self,
+        key: &BlockKey,
+        len: u64,
+        part: Range<u64>,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        let blocks = self.0.lock().unwrap();
+        let block = blocks.get(key).filter(|block| block.len() as u64 == len);
+        let part = usize::try_from(part.start).unwrap()..usize::try_from(part.end).unwrap();
+        Ok(block.map(|block| block[part].to_vec()))
     }
 
     fn put(&self, key: &BlockKey, data: &[u8]) -> Result<(), PortError> {

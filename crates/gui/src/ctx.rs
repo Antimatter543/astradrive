@@ -10,7 +10,6 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use adw::prelude::*;
-use astradrive_adapter_cache::DiskBlockCache;
 use astradrive_adapter_dbus::HostStatus;
 use astradrive_composition::Services;
 use astradrive_i18n::Localizer;
@@ -87,13 +86,6 @@ pub fn spawn<T: Send + 'static>(
         }
     });
     abort
-}
-
-/// The cache of downloaded content. The error is already translated.
-pub fn open_cache(services: &Services, i18n: &Localizer) -> Result<Arc<DiskBlockCache>, String> {
-    let settings = services.local.get_settings().execute();
-    let limit = settings.map_err(|e| i18n.app_error(&e))?.cache_limit;
-    astradrive_composition::stream::open_cache(i18n, limit)
 }
 
 /// Makes the background process start a round now, to pick up a change in

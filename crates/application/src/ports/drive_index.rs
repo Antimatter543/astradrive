@@ -24,11 +24,13 @@ pub enum LocalChange {
         to: Option<DriveItemId>,
         name: Option<String>,
     },
-    /// `version`: what a file held when it was deleted here.
-    Trash { version: Option<String> },
-    /// Of someone else's item.
-    RemoveFromMyDrive { parent: DriveItemId },
-    /// Out of the trash.
+    /// Someone else's item is taken out of My Drive instead. `versions`: what
+    /// a file may hold; if it holds something else by then, it was edited
+    /// elsewhere and stays. Empty: whatever it holds.
+    Trash { versions: Vec<String> },
+    /// A folder that was empty: trashed if it still is.
+    RemoveFolder,
+    /// Out of the trash, or back into My Drive.
     Restore,
 }
 
@@ -38,6 +40,9 @@ pub struct QueuedChange {
     /// Grows with each change of any account.
     pub seq: i64,
     pub id: DriveItemId,
+    /// The folder it was in here before.
+    pub from: Option<DriveItemId>,
+    /// Whether it is a folder itself.
     pub folder: bool,
     pub change: LocalChange,
 }

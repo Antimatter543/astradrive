@@ -19,26 +19,24 @@ pub struct AddedAccount {
 ///
 /// Adding an account that is already linked refreshes its stored details and
 /// credentials: how to sign in again once Google asks for it.
-pub struct AddAccount<'a, A, C, D, R, S> {
+pub struct AddAccount<'a, A, C, D> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
-    accounts: &'a R,
-    settings: &'a S,
+    accounts: &'a dyn AccountRepository,
+    settings: &'a dyn SettingsRepository,
 }
 
-impl<'a, A, C, D, R, S> AddAccount<'a, A, C, D, R, S>
+impl<'a, A, C, D> AddAccount<'a, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    R: AccountRepository,
-    S: SettingsRepository,
 {
     pub fn new(
         tokens: &'a TokenProvider<A, C>,
         drive: &'a D,
-        accounts: &'a R,
-        settings: &'a S,
+        accounts: &'a dyn AccountRepository,
+        settings: &'a dyn SettingsRepository,
     ) -> Self {
         Self {
             tokens,

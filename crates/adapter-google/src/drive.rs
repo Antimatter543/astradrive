@@ -2,12 +2,13 @@ use std::time::{Duration, SystemTime};
 
 use astradrive_application::ports::{
     AccessToken, ChangedItems, DriveAccountInfo, DriveService, FileReader, ItemChange, PortError,
-    UploadTarget,
+    Trashed, UploadTarget,
 };
 use astradrive_domain::{
     Account, AccountId, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, Email, ItemKind,
     StorageQuota, TrashedItem,
 };
+use jiff::Timestamp;
 use oauth2::reqwest::{Method, StatusCode, header};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -25,7 +26,7 @@ const RETRY_WAITS: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 /// Ids asked for at once for new files.
-const NEW_IDS: &str = "200";
+const NEW_IDS: &str = "1000";
 const ABOUT_FIELDS: &str = "user(displayName,emailAddress,permissionId),storageQuota(limit,usage)";
 const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,\
      capabilities(canDownload,canEdit,canTrash,canRemoveMyDriveParent)";
@@ -493,33 +494,25 @@ impl DriveService for GoogleDrive {
         files.into_iter().map(file_to_item).collect()
     }
 
-    async fn item(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
-        let file: File = self
-            .get(
-                token,
-                endpoint(&["files", id.as_str()]),
-                &[("fields", FILE_FIELDS), ("supportsAllDrives", "true")],
-            )
-            .await?;
-        file_to_item(file)
-    }
-
-    async fn item_and_trashed(
+    async fn look(
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-    ) -> Result<(DriveItem, bool), PortError> {
+    ) -> Result<(DriveItem, Trashed), PortError> {
+        let fields = format!("{FILE_FIELDS},trashed,explicitlyTrashed");
         let found: ChangedFile = self
             .get(
                 token,
                 endpoint(&["files", id.as_str()]),
-                &[
-                    ("fields", &format!("{FILE_FIELDS},trashed")),
-                    ("supportsAllDrives", "true"),
-                ],
+                &[("fields", &fields), ("supportsAllDrives", "true")],
             )
             .await?;
-        Ok((file_to_item(found.file)?, found.trashed))
+        let trashed = match (found.trashed, found.explicitly_trashed) {
+            (false, _) => Trashed::No,
+            (true, Some(false)) => Trashed::WithFolder,
+            (true, _) => Trashed::Itself,
+        };
+        Ok((file_to_item(found.file)?, trashed))
     }
 
     async fn changes_cursor(&self, token: &AccessToken) -> Result<String, PortError> {
@@ -638,7 +631,8 @@ impl DriveService for GoogleDrive {
         modified: SystemTime,
         content: &mut R,
     ) -> Result<DriveItem, PortError> {
-        let modified = humantime::format_rfc3339_millis(modified).to_string();
+        let modified = Timestamp::try_from(modified).map_err(PortError::new)?;
+        let modified = format!("{modified:.3}");
         let (method, url, metadata) = match target {
             UploadTarget::New { id, parent, name } => (
                 Method::POST,
@@ -681,19 +675,18 @@ impl DriveService for GoogleDrive {
         &self,
         token: &AccessToken,
         id: &DriveItemId,
-        from: &DriveItemId,
-        to: &DriveItemId,
+        from: Option<&DriveItemId>,
+        to: Option<&DriveItemId>,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        let mut query = vec![("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
-        if from != to {
-            query.extend([
-                ("addParents", to.as_str()),
-                ("removeParents", from.as_str()),
-            ]);
+        let fields = format!("{FILE_FIELDS},trashed,explicitlyTrashed");
+        let mut query = vec![("fields", fields.as_str()), ("supportsAllDrives", "true")];
+        if let Some(to) = to {
+            query.push(("addParents", to.as_str()));
+            query.extend(from.map(|from| ("removeParents", from.as_str())));
         }
         let body = serde_json::json!({ "name": name });
-        let file: File = self
+        let moved: ChangedFile = self
             .send(
                 token,
                 Method::PATCH,
@@ -702,7 +695,11 @@ impl DriveService for GoogleDrive {
                 &body,
             )
             .await?;
-        file_to_item(file)
+        // Out of a trashed folder: Drive marks it as trashed itself then.
+        if to.is_some() && moved.explicitly_trashed == Some(true) {
+            return self.restore(token, id).await;
+        }
+        file_to_item(moved.file)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
@@ -885,7 +882,7 @@ fn trashed_to_items(files: Vec<TrashedFile>) -> Result<Vec<TrashedItem>, PortErr
             let trashed_at = f
                 .trashed_time
                 .as_deref()
-                .map(humantime::parse_rfc3339)
+                .map(parse_time)
                 .transpose()
                 .map_err(PortError::new)?;
             Ok(TrashedItem {
@@ -894,6 +891,10 @@ fn trashed_to_items(files: Vec<TrashedFile>) -> Result<Vec<TrashedItem>, PortErr
             })
         })
         .collect()
+}
+
+fn parse_time(time: &str) -> Result<SystemTime, jiff::Error> {
+    time.parse::<Timestamp>()?.try_into()
 }
 
 fn file_to_item(file: File) -> Result<DriveItem, PortError> {
@@ -920,7 +921,7 @@ fn file_to_item(file: File) -> Result<DriveItem, PortError> {
         },
     };
     let modified = match file.modified_time {
-        Some(time) => humantime::parse_rfc3339(&time).map_err(PortError::new)?,
+        Some(time) => parse_time(&time).map_err(PortError::new)?,
         None => SystemTime::UNIX_EPOCH,
     };
     Ok(DriveItem {
@@ -1244,10 +1245,7 @@ mod tests {
         let items = trashed_to_items(page.files).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item.name, "Docs");
-        assert_eq!(
-            items[0].trashed_at,
-            humantime::parse_rfc3339("2026-10-20T10:00:00Z").ok()
-        );
+        assert_eq!(items[0].trashed_at, parse_time("2026-10-20T10:00:00Z").ok());
     }
 
     #[test]

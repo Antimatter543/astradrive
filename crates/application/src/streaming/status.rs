@@ -8,10 +8,7 @@ use astradrive_domain::DriveItemId;
 use astradrive_domain::local_name::is_ignored;
 
 use super::{Content, NodeId, StagedTarget, StreamingDrive};
-use crate::ports::{
-    Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, SettingsRepository,
-    StagingArea,
-};
+use crate::ports::{Authenticator, BlockKey, CredentialStore, DriveService};
 
 /// How long the offline items read from the settings are trusted: a file
 /// manager asks about every file it shows.
@@ -79,14 +76,11 @@ pub struct FileStatus {
     pub id: Option<DriveItemId>,
 }
 
-impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
+impl<A, C, D> StreamingDrive<'_, A, C, D>
 where
     A: Authenticator,
     C: CredentialStore,
     D: DriveService,
-    K: BlockCache,
-    S: SettingsRepository,
-    G: StagingArea,
 {
     /// `None` for what is not in Drive nor going there. Never waits for Drive.
     pub fn status(&self, node: NodeId) -> Option<FileStatus> {
@@ -173,17 +167,10 @@ where
         if is_offline(node) {
             return Pinned::Itself;
         }
-        let mut seen = BTreeSet::from([node]);
-        let mut above = vec![node];
-        while let Some(node) = above.pop() {
-            for dir in table.dirs_of(node) {
-                if is_offline(dir) {
-                    return Pinned::Inside;
-                }
-                if seen.insert(dir) {
-                    above.push(dir);
-                }
-            }
+        // Bounded, in case of a loop.
+        let above = std::iter::successors(table.dir_of(node), |dir| table.dir_of(*dir));
+        if above.take(256).any(is_offline) {
+            return Pinned::Inside;
         }
         Pinned::No
     }

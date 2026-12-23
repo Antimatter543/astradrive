@@ -34,17 +34,20 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **The index** (`streaming/index.rs`) is updated from Drive's change feed, whose answers may be older than what this computer did meanwhile. `Pending::confirmed` keeps those from being undone.
 
-**The change queue** (`streaming/queue.rs`). Creating folders, renaming, moving, trashing and restoring are saved to SQLite with the index change they make, show at once, and are sent by `SendChanges`. The index always holds *what Drive has, with the queued changes made to it*: whatever Drive says goes through `Pending::project` first. Sending looks at Drive before changing it, so a repeat after a lost answer does nothing. Uploads wait for a folder not created yet; trashing a folder waits for the uploads in it. Before the index is built, changes go straight to Drive (`DriveService::queues_changes`). `streaming/tests/queue.rs` has two random mixes: after touching any of this, run them over others too: `SEEDS=401..9000 cargo test -p astradrive-application mix`.
+**The change queue** (`streaming/queue.rs`). Creating folders, renaming, moving, trashing and restoring are saved to SQLite with the index change they make, show at once, and are sent by `SendChanges`. The index always holds *what Drive has, with the queued changes made to it*: whatever Drive says goes through `Pending::project` first. Sending looks at Drive before changing it, so a repeat after a lost answer does nothing. Uploads wait for a folder not created yet; trashing a folder waits for the uploads in it. Removing an empty folder (`RemoveFolder`) looks whether it is still empty in Drive: what others added stays. Before the index is built, changes go straight to Drive. `IndexedDrive` holds the index, the queue and Drive itself: only what must ask Google goes through `google()`, and how one item is through `look()`, because Drive calls the content of a restored folder trashed for some seconds more. `streaming/tests/queue.rs` has two random mixes, and `side_by_side.rs` runs changes, uploads and index updates at the same time with random pauses: after touching any of this, run them over others too: `SEEDS=401..9000 cargo test -p astradrive-application mix` (and `side_by_side_runs`).
 
 **Writing** (`streaming/write.rs`, `streaming/upload.rs`). Every write goes to staging first; closing the file marks it complete, and only complete files upload by themselves. New files wait for `new_file_quiet`, because programs save through temporary files renamed over the original. `next_step` looks at Drive before each upload. Things about Drive that are easy to get wrong:
 - Uploading into a trashed folder *succeeds*, and the file is unreachable. `usable_folder` checks the whole path first.
+- Moving something out of a trashed folder *succeeds*, and marks it as trashed itself. `move_item` restores it then.
+- Restoring a folder also restores what was trashed in it *before*, even by itself.
 - An upload whose answer was lost may have worked. New files carry an ID reserved beforehand, and edits remember the MD5 sent, so a retry never duplicates or conflicts with itself.
 - Resumable uploads continue from the `Range` Drive reports, in multiples of 256 KiB.
 - Drive cannot replace a file only if it is unchanged. `StagedReader` looks once more before the last piece leaves when sending took longer than `recheck_after`.
+- One Drive file is changed by one request at a time: of two answers, the older could be taken for the newer. `claim_item` and `Pending::next` see to it.
 - Anything can happen to a file while it uploads (rename, delete, save over, another write). `try_upload` compares before and after, and `finish_upload` records nothing if it no longer matches. Tests for all of it: `streaming/tests/races.rs`.
-- A file deleted here before Drive's answer came may exist in Drive all the same: `trash_if_there` queues trashing it.
+- A file deleted here before Drive's answer came may exist in Drive all the same: `finish_trashing` queues trashing it.
 
-**Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time.
+**Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time, and looks again only once the offline items or the index changed (or an hour passed).
 
 **Trash** (`streaming/trash_dir.rs`). File managers' `.Trash-<uid>` is emulated in memory: moving in trashes in Drive, moving out restores.
 

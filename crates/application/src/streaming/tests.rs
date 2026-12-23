@@ -8,45 +8,48 @@ use crate::use_cases::fakes::{
 };
 use crate::use_cases::fakes::{InMemoryIndex, InMemoryStaging};
 
-type Fs<'a> = StreamingDrive<
-    'a,
-    FakeAuth,
-    InMemoryCredentials,
-    FakeDrive,
-    InMemoryBlocks,
-    InMemorySettings,
-    InMemoryStaging,
->;
+type Fs<'a> = StreamingDrive<'a, FakeAuth, InMemoryCredentials, FakeDrive>;
 
 struct World {
     account: Account,
     tokens: TokenProvider<FakeAuth, InMemoryCredentials>,
-    drive: FakeDrive,
+    drive: IndexedDrive<FakeDrive>,
+    index: Arc<InMemoryIndex>,
     cache: InMemoryBlocks,
     settings: InMemorySettings,
     staging: InMemoryStaging,
     state: StreamState,
 }
 
+/// Its index is empty until the first `update`: what is shown comes from
+/// Drive until then, and changes are made there right away.
 fn world(listing_ttl: Duration) -> World {
+    world_with(listing_ttl, |drive| drive)
+}
+
+/// With more in Drive.
+fn world_with(listing_ttl: Duration, more: impl FnOnce(FakeDrive) -> FakeDrive) -> World {
     let account = account("1", "ana@x.com");
+    let index: Arc<InMemoryIndex> = Arc::default();
+    let drive = FakeDrive::new(account.clone())
+        .with_folder("root", "docs", "Docs")
+        .with_content("docs", "a", "a.txt", "0123456789abcdefghij")
+        .with_item(
+            "docs",
+            "sheet",
+            "Budget",
+            ItemKind::GoogleDoc {
+                url: "https://docs.google.com/spreadsheets/d/sheet".into(),
+            },
+        )
+        .with_item("docs", "link", "link", ItemKind::Shortcut);
     World {
         tokens: TokenProvider::new(
             FakeAuth::default(),
             InMemoryCredentials::with_token("1", FakeAuth::REFRESH_TOKEN),
         ),
-        drive: FakeDrive::new(account.clone())
-            .with_folder("root", "docs", "Docs")
-            .with_content("docs", "a", "a.txt", "0123456789abcdefghij")
-            .with_item(
-                "docs",
-                "sheet",
-                "Budget",
-                ItemKind::GoogleDoc {
-                    url: "https://docs.google.com/spreadsheets/d/sheet".into(),
-                },
-            )
-            .with_item("docs", "link", "link", ItemKind::Shortcut),
+        drive: IndexedDrive::new(more(drive), index.clone(), account.id.clone()).unwrap(),
+        index,
         account,
         cache: InMemoryBlocks::default(),
         settings: InMemorySettings::default(),
@@ -76,7 +79,7 @@ impl World {
             &self.staging,
             &self.state,
             &self.account,
-            "conflict".into(),
+            &|| "conflict".into(),
         )
     }
 
@@ -114,8 +117,8 @@ async fn shows_the_drive_without_downloading_anything() {
     let docs = w.path(&["My Drive", "Docs"]).await;
     let entries = w.fs().list(docs.attr.id).await.unwrap();
 
-    assert_eq!(names(&entries), ["a.txt", "Budget.html"]);
-    assert_eq!(entries[0].attr.size, 20);
+    assert_eq!(names(&entries), ["Budget.html", "a.txt"]);
+    assert_eq!(entries[1].attr.size, 20);
     assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), 0);
 }
 
@@ -215,7 +218,7 @@ async fn listings_are_reused_until_they_expire() {
 
     w.drive.rename("a", "renamed.txt");
 
-    assert_eq!(names(&w.fs().list(docs.attr.id).await.unwrap())[0], "a.txt");
+    assert_eq!(names(&w.fs().list(docs.attr.id).await.unwrap())[1], "a.txt");
 }
 
 #[tokio::test]
@@ -228,12 +231,12 @@ async fn expired_listings_are_shown_at_once_and_refreshed_in_the_background() {
     let calls = w.drive.children_calls.load(Ordering::Relaxed);
 
     // Shown without asking Drive, and queued.
-    assert_eq!(names(&w.fs().list(docs).await.unwrap())[0], "a.txt");
+    assert_eq!(names(&w.fs().list(docs).await.unwrap())[1], "a.txt");
     assert_eq!(w.drive.children_calls.load(Ordering::Relaxed), calls);
     assert!(w.fs().refresh_pending());
 
     w.refresh().await;
-    assert_eq!(names(&w.fs().list(docs).await.unwrap())[0], "renamed.txt");
+    assert_eq!(names(&w.fs().list(docs).await.unwrap())[1], "renamed.txt");
 }
 
 #[tokio::test]
@@ -578,6 +581,7 @@ async fn deleting_a_file_while_it_uploads_leaves_nothing_in_drive() {
     let fs = w.fs();
     let (_, deleted) = tokio::join!(fs.upload_pending(Uploads::All), fs.unlink(docs, "gone.txt"));
     deleted.unwrap();
+    w.send().await.unwrap();
 
     assert!(
         w.drive.find("docs", "gone.txt").is_none(),
@@ -699,6 +703,7 @@ async fn saving_over_a_file_while_the_new_content_uploads_updates_that_file() {
     let results = w.fs().upload_pending(Uploads::All).await;
     assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
 
+    w.send().await.unwrap();
     assert_eq!(w.drive.content("a").as_deref(), Some("new version"));
     assert!(
         w.drive.find("docs", "draft").is_none(),
@@ -816,7 +821,7 @@ async fn emptying_the_desktop_trash_never_deletes_from_drive() {
     w.fs().unlink(files, "a.txt").await.unwrap();
 
     // Still in the Drive trash, restorable for 30 days.
-    let trash = crate::use_cases::DriveTrash::new(&w.tokens, &w.drive, &w.settings);
+    let trash = crate::use_cases::DriveTrash::new(&w.tokens, w.fake(), &w.settings);
     let entries = trash.list(&w.account).await.unwrap();
     assert!(entries.iter().any(|e| e.item.id.as_str() == "a"));
 }
@@ -880,102 +885,22 @@ async fn without_drive_the_last_listing_is_still_shown() {
         .into_iter()
         .map(|e| e.name)
         .collect();
-    assert_eq!(names, ["a.txt", "Budget.html"]);
-}
-
-#[tokio::test]
-async fn preloaded_folders_can_be_browsed_without_drive() {
-    let w = world(Duration::ZERO);
-    w.fs().preload(&DriveItemId::new("docs")).await.unwrap();
-
-    // Nothing was opened by hand, and now Drive cannot be listed.
-    w.drive.fail_listing("root");
-    w.drive.fail_listing("docs");
-
-    let file = w.path(&["My Drive", "Docs", "a.txt"]).await;
-    assert_eq!(file.attr.size, 20);
-}
-
-#[tokio::test]
-async fn preloading_a_file_lists_the_folder_holding_it() {
-    let w = world(Duration::ZERO);
-    w.fs().preload(&DriveItemId::new("a")).await.unwrap();
-    w.drive.fail_listing("root");
-    w.drive.fail_listing("docs");
-
-    assert_eq!(w.path(&["My Drive", "Docs", "a.txt"]).await.attr.size, 20);
+    assert_eq!(names, ["Budget.html", "a.txt"]);
 }
 
 // --- Index -------------------------------------------------------------------
 
-type IndexedFs<'a> = StreamingDrive<
-    'a,
-    FakeAuth,
-    InMemoryCredentials,
-    IndexedDrive<FakeDrive, InMemoryIndex>,
-    InMemoryBlocks,
-    InMemorySettings,
-    InMemoryStaging,
->;
-
-/// A mount whose listings come from the index once it is built.
-struct IndexWorld {
-    account: Account,
-    tokens: TokenProvider<FakeAuth, InMemoryCredentials>,
-    drive: IndexedDrive<FakeDrive, InMemoryIndex>,
-    cache: InMemoryBlocks,
-    settings: InMemorySettings,
-    staging: InMemoryStaging,
-    state: StreamState,
-}
-
-impl IndexWorld {
+impl World {
     fn new() -> Self {
-        Self::with(|drive| drive)
+        world(Duration::from_secs(60))
     }
 
-    /// With more in Drive than `world` has.
     fn with(more: impl FnOnce(FakeDrive) -> FakeDrive) -> Self {
-        let World {
-            account,
-            tokens,
-            drive,
-            cache,
-            settings,
-            staging,
-            state,
-        } = world(Duration::from_secs(60));
-        let drive = IndexedDrive::new(more(drive), Arc::default(), account.id.clone()).unwrap();
-        Self {
-            account,
-            tokens,
-            drive,
-            cache,
-            settings,
-            staging,
-            state,
-        }
-    }
-
-    fn fs(&self) -> IndexedFs<'_> {
-        StreamingDrive::new(
-            &self.tokens,
-            &self.drive,
-            &self.cache,
-            &self.settings,
-            &self.staging,
-            &self.state,
-            &self.account,
-            "conflict".into(),
-        )
+        world_with(Duration::from_secs(60), more)
     }
 
     fn fake(&self) -> &FakeDrive {
-        self.drive.inner().0
-    }
-
-    fn index(&self) -> &InMemoryIndex {
-        self.drive.inner().1
+        &self.drive
     }
 
     fn children_calls(&self) -> usize {
@@ -997,7 +922,7 @@ impl IndexWorld {
         let changes = SendChanges::new(&self.tokens, &self.drive, &self.state);
         let mut undone = Vec::new();
         while let Some(result) = changes.next(&self.account).await {
-            undone.extend(result?.map(|u| u.name));
+            undone.extend(result?.into_iter().map(|u| u.name));
         }
         Ok(undone)
     }
@@ -1021,30 +946,30 @@ impl IndexWorld {
 
 #[tokio::test]
 async fn once_indexed_the_drive_is_browsed_without_asking_drive() {
-    let w = IndexWorld::new();
+    let w = World::new();
     assert!(w.update().await.unwrap().rebuilt);
 
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
     assert_eq!(w.children_calls(), 0);
 }
 
 #[tokio::test]
 async fn before_the_index_is_built_folders_are_listed_from_drive() {
-    let w = IndexWorld::new();
+    let w = World::new();
 
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
     assert!(w.children_calls() > 0);
 }
 
 #[tokio::test]
 async fn changes_in_drive_show_as_soon_as_the_feed_reports_them() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     w.names(&["My Drive", "Docs"]).await;
 
@@ -1056,14 +981,14 @@ async fn changes_in_drive_show_as_soon_as_the_feed_reports_them() {
     // Listed again at once, though the listing had not expired.
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["renamed.txt", "Budget.html"]
+        ["Budget.html", "renamed.txt"]
     );
     assert_eq!(w.children_calls(), 0);
 }
 
 #[tokio::test]
 async fn local_changes_are_in_the_index_before_the_feed_reports_them() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     let docs = w
         .fs()
@@ -1090,7 +1015,7 @@ async fn local_changes_are_in_the_index_before_the_feed_reports_them() {
 
 #[tokio::test]
 async fn the_indexed_drive_can_be_browsed_without_drive() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
 
     w.fake().fail_listing("root");
@@ -1101,59 +1026,54 @@ async fn the_indexed_drive_can_be_browsed_without_drive() {
 
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
 }
 
 #[tokio::test]
 async fn the_whole_drive_is_listed_again_now_and_then() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     assert!(!w.update().await.unwrap().rebuilt);
 
     let old = SystemTime::now() - REBUILD_INTERVAL;
-    w.index().set_built(&w.account.id, old);
+    w.index.set_built(&w.account.id, old);
 
     assert!(w.update().await.unwrap().rebuilt);
 }
 
 #[tokio::test]
 async fn a_failed_first_listing_leaves_no_index() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.fake().fail_listing("root");
 
     assert!(w.update().await.is_err());
-    assert_eq!(w.index().status(&w.account.id).unwrap(), None);
+    assert_eq!(w.index.status(&w.account.id).unwrap(), None);
 }
 
 #[tokio::test]
 async fn trashed_folders_come_back_with_their_content() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
-    let token = w.tokens.access_token(&w.account).await.unwrap();
-    w.drive
-        .trash(&token, &DriveItemId::new("docs"))
-        .await
-        .unwrap();
-    w.state.table().invalidate_all();
+    let files = w.to_trash("My Drive/Docs").await;
+    w.send().await.unwrap();
     assert!(!w.names(&["My Drive"]).await.contains(&"Docs".to_string()));
 
-    w.drive
-        .restore(&token, &DriveItemId::new("docs"))
-        .await
-        .unwrap();
+    let my_drive = w.dir("My Drive").await;
+    let restored = w.fs().rename(files, "Docs", my_drive, "Docs").await;
+    restored.unwrap();
     w.state.table().invalidate_all();
 
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
     assert_eq!(w.children_calls(), 0);
 }
 
 #[tokio::test]
 async fn new_shared_drives_show_as_soon_as_the_feed_reports_them() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     assert_eq!(w.names(&[]).await, ["My Drive"]);
 
@@ -1173,13 +1093,12 @@ async fn new_shared_drives_show_as_soon_as_the_feed_reports_them() {
 /// `world`, plus a file named like `a.txt` in another folder, with an id
 /// that sorts before it: moved next to it, it would be numbered first.
 fn same_names() -> World {
-    let mut w = world(Duration::ZERO);
-    let drive = std::mem::replace(&mut w.drive, FakeDrive::new(w.account.clone()));
-    w.drive = drive
-        .with_folder("root", "other", "Other")
-        .with_content("other", "0a", "a.txt", "theirs")
-        .with_folder("other", "0docs", "Docs");
-    w
+    world_with(Duration::ZERO, |drive| {
+        drive
+            .with_folder("root", "other", "Other")
+            .with_content("other", "0a", "a.txt", "theirs")
+            .with_folder("other", "0docs", "Docs")
+    })
 }
 
 impl World {
@@ -1236,7 +1155,7 @@ async fn same_name_files_keep_their_names_when_one_leaves() {
 
     assert_eq!(
         names(&w.fs().list(docs).await.unwrap()),
-        ["a (2).txt", "Budget.html"]
+        ["Budget.html", "a (2).txt"]
     );
     assert_eq!(w.node("a (2).txt").await, theirs);
 }
@@ -1271,7 +1190,7 @@ async fn a_same_name_shared_drive_never_takes_the_path_of_a_shown_one() {
     assert_ne!(w.path(&["Shared drives", "Team (2)"]).await.attr.id, team);
 }
 
-impl IndexWorld {
+impl World {
     /// What the file at `My Drive/Docs/<name>` reads.
     async fn content(&self, name: &str) -> String {
         let fs = self.fs();
@@ -1288,7 +1207,7 @@ impl IndexWorld {
             self.fake(),
             &self.cache,
             &self.settings,
-            self.index(),
+            &*self.index,
             8,
         )
         .add(&self.account, std::path::Path::new(path))
@@ -1301,7 +1220,7 @@ impl IndexWorld {
 
 #[tokio::test]
 async fn kept_names_stay_after_a_restart_and_offline_uses_them_too() {
-    let mut w = IndexWorld::with(|drive| {
+    let mut w = World::with(|drive| {
         drive
             .with_folder("root", "other", "Other")
             .with_content("other", "0a", "a.txt", "theirs")
@@ -1309,10 +1228,10 @@ async fn kept_names_stay_after_a_restart_and_offline_uses_them_too() {
     w.update().await.unwrap();
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
-    let restart = |w: &mut IndexWorld| w.state = world(Duration::from_secs(60)).state;
-    let (content, offline) = (IndexWorld::content, IndexWorld::offline_add);
+    let restart = |w: &mut World| w.state = world(Duration::from_secs(60)).state;
+    let (content, offline) = (World::content, World::offline_add);
 
     w.fake().move_to("0a", "docs");
     w.update().await.unwrap();
@@ -1328,19 +1247,19 @@ async fn kept_names_stay_after_a_restart_and_offline_uses_them_too() {
     w.update().await.unwrap();
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a (2).txt", "Budget.html"]
+        ["Budget.html", "a (2).txt"]
     );
     restart(&mut w);
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a (2).txt", "Budget.html"]
+        ["Budget.html", "a (2).txt"]
     );
     assert_eq!(offline(&w, "My Drive/Docs/a (2).txt").await, "0a");
 }
 
 #[tokio::test]
 async fn names_kept_by_background_listings_are_recorded_too() {
-    let mut w = IndexWorld::with(|drive| {
+    let mut w = World::with(|drive| {
         drive
             .with_folder("root", "other", "Other")
             .with_content("other", "0a", "a.txt", "theirs")
@@ -1349,7 +1268,7 @@ async fn names_kept_by_background_listings_are_recorded_too() {
     w.update().await.unwrap();
     assert_eq!(
         w.names(&["My Drive", "Docs"]).await,
-        ["a.txt", "Budget.html"]
+        ["Budget.html", "a.txt"]
     );
 
     // Changes reach the index, and the expired listing is refreshed.
@@ -1362,7 +1281,7 @@ async fn names_kept_by_background_listings_are_recorded_too() {
     while w.fs().refresh_next().await {}
 
     let recorded = w
-        .index()
+        .index
         .local_names(&w.account.id, &DriveItemId::new("docs"))
         .unwrap();
     assert_eq!(
@@ -1641,13 +1560,8 @@ async fn tells_file_managers_where_each_file_is() {
     assert_eq!(w.fs().status(ROOT), None);
 }
 
-impl IndexWorld {
-    fn set_offline(&self, offline: bool) {
-        self.fake().offline.store(offline, Ordering::Relaxed);
-        self.tokens.forget(&self.account);
-    }
-
-    async fn node(&self, path: &[&str]) -> NodeId {
+impl World {
+    async fn node_at(&self, path: &[&str]) -> NodeId {
         let mut dir = ROOT;
         for name in path {
             let found = self.fs().lookup(dir, name).await.unwrap();
@@ -1657,17 +1571,17 @@ impl IndexWorld {
     }
 
     async fn read(&self, path: &[&str]) -> String {
-        let node = self.node(path).await;
+        let node = self.node_at(path).await;
         String::from_utf8(self.fs().read(node, 0, 1 << 20).await.unwrap()).unwrap()
     }
 }
 
 #[tokio::test]
 async fn saving_through_a_temporary_file_works_offline() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
     w.set_offline(true);
-    let docs = w.node(&["My Drive", "Docs"]).await;
+    let docs = w.node_at(&["My Drive", "Docs"]).await;
     let temp = w.fs().create(docs, "a.txt.Xy12").await.unwrap().attr.id;
     w.fs().hold(temp);
     w.fs().write(temp, 0, b"atomic").unwrap();
@@ -1686,9 +1600,9 @@ async fn saving_through_a_temporary_file_works_offline() {
 
 #[tokio::test]
 async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
-    let w = IndexWorld::new();
+    let w = World::new();
     w.update().await.unwrap();
-    let docs = w.node(&["My Drive", "Docs"]).await;
+    let docs = w.node_at(&["My Drive", "Docs"]).await;
     let trash = w.fs().mkdir(ROOT, ".Trash-1000").await.unwrap().attr.id;
     let files = w.fs().mkdir(trash, "files").await.unwrap().attr.id;
     let file = w.fs().create(docs, "draft.txt").await.unwrap();
@@ -1727,3 +1641,4 @@ async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
 mod queue;
 mod races;
 mod safety;
+mod side_by_side;
