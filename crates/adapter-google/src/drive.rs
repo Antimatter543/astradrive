@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::{Duration, SystemTime};
 
 use astradrive_application::ports::{
@@ -20,6 +21,9 @@ const API: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 /// Resumable uploads send content in pieces; Drive wants multiples of 256 KiB.
 const UPLOAD_CHUNK: usize = 32 * 256 * 1024;
+/// Files up to this size are sent in one request, which takes a quarter less
+/// time than two. Larger ones in a session, which goes on where it broke off.
+const WHOLE_UP_TO: u64 = 1 << 20;
 /// Enough to send one of them over the slowest connections.
 const PIECE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Waits before trying a piece again when the connection breaks off.
@@ -230,6 +234,33 @@ impl GoogleDrive {
             }
         }
     }
+}
+
+/// A file's details and its content as one request body, and the type of that.
+/// Drive tells the type of the file by its name and content.
+async fn both<R: FileReader>(
+    metadata: &[u8],
+    size: u64,
+    content: &mut R,
+) -> Result<(String, Vec<u8>), PortError> {
+    // Random, so no content has it in it.
+    let random = || RandomState::new().build_hasher().finish();
+    let boundary = format!("{:016x}{:016x}", random(), random());
+    let first = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+    let mut body = first.into_bytes();
+    body.extend_from_slice(metadata);
+    let next = format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n");
+    body.extend_from_slice(next.as_bytes());
+    let mut at = body.len();
+    body.resize(at + usize::try_from(size).map_err(PortError::new)?, 0);
+    while at < body.len() {
+        match content.read(&mut body[at..]).await? {
+            0 => return Err(PortError::new("file shrank during upload")),
+            read => at += read,
+        }
+    }
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok((format!("multipart/related; boundary={boundary}"), body))
 }
 
 /// A request that got no complete answer: told apart from what Drive answers
@@ -654,23 +685,38 @@ impl DriveService for GoogleDrive {
                 serde_json::json!({ "modifiedTime": modified }),
             ),
         };
+        let metadata = serde_json::to_vec(&metadata).map_err(PortError::new)?;
+        let whole = size <= WHOLE_UP_TO;
+        let (client, kind) = match whole {
+            true => (&self.uploads, "multipart"),
+            false => (&self.http, "resumable"),
+        };
         let query = [
-            ("uploadType", "resumable"),
+            ("uploadType", kind),
             ("fields", FILE_FIELDS),
             ("supportsAllDrives", "true"),
         ];
-        let response = self
-            .http
+        let request = client
             .request(method, url)
             .query(&query)
-            .bearer_auth(token.secret())
-            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
-            .header("X-Upload-Content-Length", size)
-            .body(serde_json::to_vec(&metadata).map_err(PortError::new)?)
-            .send()
-            .await
-            .map_err(request_error)?;
-        let response = check_status(response).await?;
+            .bearer_auth(token.secret());
+        let request = if whole {
+            let (kind, body) = both(&metadata, size, content).await?;
+            request
+                .timeout(ANSWER_TIMEOUT + PIECE_TIMEOUT)
+                .header(header::CONTENT_TYPE, kind)
+                .body(body)
+        } else {
+            request
+                .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                .header("X-Upload-Content-Length", size)
+                .body(metadata)
+        };
+        let response = check_status(request.send().await.map_err(request_error)?).await?;
+        if whole {
+            let bytes = response.bytes().await.map_err(request_error)?;
+            return file_to_item(serde_json::from_slice(&bytes).map_err(PortError::new)?);
+        }
         let session = response
             .headers()
             .get(header::LOCATION)
@@ -1060,6 +1106,23 @@ mod tests {
 
         send(&url, content).await.unwrap();
         assert_eq!(told.recv().unwrap(), content);
+    }
+
+    #[tokio::test]
+    async fn a_small_file_goes_with_its_details() {
+        let (kind, body) = both(br#"{"name":"a"}"#, 5, &mut Content(b"he\0lo".to_vec(), 0))
+            .await
+            .unwrap();
+        let boundary = kind.rsplit_once('=').unwrap().1;
+        let expected = format!(
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n\
+             {{\"name\":\"a\"}}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n\
+             he\0lo\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(String::from_utf8(body).unwrap(), expected);
+
+        let shrunk = both(b"{}", 5, &mut Content(b"he".to_vec(), 0)).await;
+        assert!(shrunk.is_err());
     }
 
     #[tokio::test]

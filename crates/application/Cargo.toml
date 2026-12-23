@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 md-5 = "0.11.0"
 astradrive-domain = { path = "../domain" }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 

@@ -18,9 +18,9 @@ use astradrive_application::streaming::{
 use astradrive_domain::StorageQuota;
 use fuser::{
     BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
-    ReplyXattr, Request, TimeOrNow, WriteFlags,
+    Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 
 /// How long the kernel may reuse attributes and names before asking again.
@@ -187,6 +187,21 @@ impl<B: StreamBackend> StreamFs<B> {
 }
 
 impl<B: StreamBackend> Filesystem for StreamFs<B> {
+    /// What the kernel may do differently, if it can (since Linux 5.12).
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        for flag in [
+            // Opening to replace all of a file says so. Else it is opened to
+            // be edited first, for which its old content would be downloaded.
+            InitFlags::FUSE_ATOMIC_O_TRUNC,
+            // Nothing here has set-user-ID bits or capabilities a write would
+            // have to take away. Else the kernel asks before each write.
+            InitFlags::FUSE_HANDLE_KILLPRIV_V2,
+        ] {
+            let _ = config.add_capabilities(flag);
+        }
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = match utf8(name) {
             Ok(name) => name,
@@ -241,8 +256,8 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let writing = flags.0 & O_ACCMODE != 0;
         let truncate = flags.0 & O_TRUNC != 0;
+        let writing = truncate || flags.0 & O_ACCMODE != 0;
         self.spawn(|backend, _| async move {
             match backend.attr(ino.0) {
                 None => return reply.error(Errno::ENOENT),
@@ -630,6 +645,8 @@ mod tests {
     struct OneFile {
         numbers: Mutex<Vec<u64>>,
         closed: AtomicUsize,
+        /// How many times one was opened to replace all of it.
+        replaced: AtomicUsize,
     }
 
     const CLOSE: Duration = Duration::from_millis(500);
@@ -695,7 +712,8 @@ mod tests {
         async fn create(&self, _: NodeId, _: &str) -> Result<Entry, StreamError> {
             Err(StreamError::NotPermitted)
         }
-        async fn open_write(&self, _: NodeId, _: bool) -> Result<(), StreamError> {
+        async fn open_write(&self, _: NodeId, truncate: bool) -> Result<(), StreamError> {
+            self.replaced.fetch_add(truncate.into(), Ordering::SeqCst);
             Ok(())
         }
         fn write(&self, _: NodeId, _: u64, data: &[u8]) -> Result<u32, StreamError> {
@@ -820,6 +838,8 @@ mod tests {
         for name in ["0", "1", "2"] {
             std::fs::write(dir.path().join(name), "saved").unwrap();
         }
+        // Told so right away: their old content need not be downloaded.
+        assert_eq!(files.replaced.load(Ordering::SeqCst), 3);
 
         let begun = Instant::now();
         assert!(dir.path().join("hello.txt").exists());

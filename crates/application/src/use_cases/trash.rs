@@ -1,10 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
-use astradrive_domain::{Account, DriveItem, DriveItemId, DriveKind, Settings};
+use futures_util::{StreamExt, stream};
+
+use astradrive_domain::{Account, DriveItem, DriveItemId, DriveKind, Settings, TrashedItem};
 
 use crate::ports::{Authenticator, CredentialStore, DriveService, SettingsRepository};
 use crate::{AppError, TokenProvider};
+
+/// How many folders' names are asked for at once.
+const LOOKS_AT_ONCE: usize = 10;
 
 /// Something in the trash, with where it will go back to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,26 +61,32 @@ where
         items.sort_by_key(|t| std::cmp::Reverse(t.trashed_at));
 
         let mut names = self.drive_names(&token, &settings).await?;
-        let mut entries = Vec::with_capacity(items.len());
-        for trashed in items {
-            let location = match trashed.item.parents.first() {
-                Some(parent) => {
-                    if !names.contains_key(parent) {
-                        // A parent that is gone (or not shared with us) just has no name.
-                        let name = self.drive.look(&token, parent).await.ok().map(|p| p.0.name);
-                        names.insert(parent.clone(), name);
-                    }
-                    names[parent].clone()
-                }
-                None => None,
-            };
-            entries.push(TrashEntry {
-                item: trashed.item,
-                trashed_at: trashed.trashed_at,
-                location,
-            });
+        let parents = items.iter().filter_map(|t| t.item.parents.first());
+        let unknown: HashSet<_> = parents
+            .filter(|p| !names.contains_key(p))
+            .cloned()
+            .collect();
+        let token = &token;
+        let looks = unknown.into_iter().map(|id| async move {
+            // A folder that is gone (or not shared with us) just has no name.
+            let found = self.drive.look(token, &id).await.ok()?;
+            Some((id, found.0.name))
+        });
+        let mut looks = stream::iter(looks).buffer_unordered(LOOKS_AT_ONCE);
+        while let Some(found) = looks.next().await {
+            names.extend(found);
         }
-        Ok(entries)
+
+        let entry = |trashed: TrashedItem| TrashEntry {
+            location: trashed
+                .item
+                .parents
+                .first()
+                .and_then(|p| names.get(p).cloned()),
+            item: trashed.item,
+            trashed_at: trashed.trashed_at,
+        };
+        Ok(items.into_iter().map(entry).collect())
     }
 
     /// Puts an item back where it was. If that folder is synced, the next sync
@@ -97,7 +108,7 @@ where
         &self,
         token: &crate::ports::AccessToken,
         settings: &Settings,
-    ) -> Result<HashMap<DriveItemId, Option<String>>, AppError> {
+    ) -> Result<HashMap<DriveItemId, String>, AppError> {
         let drives = self.drive.drives(token).await.map_err(AppError::Drive)?;
         Ok(drives
             .into_iter()
@@ -106,7 +117,7 @@ where
                     DriveKind::MyDrive => settings.my_drive_folder.clone(),
                     DriveKind::Shared { name } => name,
                 };
-                (d.root, Some(name))
+                (d.root, name)
             })
             .collect())
     }
