@@ -41,7 +41,7 @@ Then give it a Google client of your own (free, once):
 2. Set up the consent screen for external users and add yourself as a test user. While the app is in *Testing*, Google asks you to sign in again every 7 days; publishing it ends that.
 3. Create an OAuth client of type **Desktop app**, download its JSON and save it as `~/.config/astradrive/oauth-client.json`.
 
-Open AstraDrive and sign in. *Preferences* has *Start at Login*. The Dolphin additions show up after logging out and in again.
+Open AstraDrive and sign in. From then on it starts with your session; *Preferences* can turn that off. The Dolphin additions show up after logging out and in again.
 
 ## Limits
 

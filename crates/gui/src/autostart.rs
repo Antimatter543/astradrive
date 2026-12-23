@@ -56,9 +56,9 @@ mod tests {
 
     #[test]
     fn exec_line_quotes_the_path() {
-        let entry = entry("/home/ana/my apps/next$gdrive");
+        let entry = entry("/home/ana/my apps/astra$drive");
         assert!(
-            entry.contains("Exec=\"/home/ana/my apps/next\\\\$gdrive\" --background\n"),
+            entry.contains("Exec=\"/home/ana/my apps/astra\\\\$drive\" --background\n"),
             "{entry}"
         );
     }

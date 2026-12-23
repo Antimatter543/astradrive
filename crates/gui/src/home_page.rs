@@ -599,6 +599,16 @@ impl HomePage {
                         let email = added.info.account.email.to_string();
                         page.ctx
                             .toast(&i18n.tr_args("account-added", [("email", email.into())]));
+                        // The Drive is there from now on, unless turned off in
+                        // Preferences: adding another account leaves that be.
+                        let accounts = page.ctx.services.local.list_accounts().execute();
+                        if accounts.is_ok_and(|accounts| accounts.len() == 1)
+                            && let Err(e) = crate::autostart::set_enabled(true)
+                        {
+                            let details = [("details", e.to_string().into())];
+                            page.ctx
+                                .toast(&i18n.tr_args("gui-autostart-failed", details));
+                        }
                         page.refresh();
                     }
                     Err(e) => page.ctx.toast(&i18n.app_error(&e)),
