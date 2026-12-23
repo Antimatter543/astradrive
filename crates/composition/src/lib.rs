@@ -147,13 +147,13 @@ impl Services {
         KeyringCredentialStore,
         TomlAccountRepository,
         TomlSettingsRepository,
-        Arc<SqliteDriveIndex>,
+        SqliteDriveIndex,
     > {
         RemoveAccount::new(
             &self.tokens,
             &self.local.accounts,
             &self.local.settings,
-            &self.local.index,
+            &*self.local.index,
             stream::waiting_uploads,
         )
     }
@@ -169,7 +169,7 @@ impl Services {
         GoogleDrive,
         astradrive_adapter_cache::DiskBlockCache,
         TomlSettingsRepository,
-        Arc<SqliteDriveIndex>,
+        SqliteDriveIndex,
     > {
         let block_size = astradrive_application::streaming::StreamConfig::default().block_size;
         astradrive_application::use_cases::Offline::new(
@@ -177,7 +177,7 @@ impl Services {
             &self.drive,
             cache,
             &self.local.settings,
-            &self.local.index,
+            &*self.local.index,
             block_size,
         )
     }

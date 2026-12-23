@@ -11,10 +11,12 @@
 
 use std::time::SystemTime;
 
+use astradrive_domain::ItemKind;
 use astradrive_domain::local_name::drive_name;
-use astradrive_domain::{DriveItemId, ItemKind};
 
-use super::{Content, Entry, LocalDir, Node, NodeId, ROOT, StreamError, StreamingDrive};
+use super::{
+    Content, Entry, LocalDir, Node, NodeId, ROOT, StreamError, StreamingDrive, is_ignored,
+};
 use crate::AppError;
 use crate::ports::{
     Authenticator, BlockCache, CredentialStore, DriveService, SettingsRepository, StagedTarget,
@@ -146,65 +148,50 @@ where
         new_name: &str,
     ) -> Result<(), StreamError> {
         let source = self.lookup(dir, name).await?.ok_or(StreamError::NotFound)?;
-        // What is only here goes to Drive first, so its trash can restore it.
-        self.upload_before_trashing(source.attr.id).await?;
-        let content = self
-            .state
-            .table()
-            .content(source.attr.id)
-            .ok_or(StreamError::NotFound)?;
-        let parent = self.folder_of(dir)?;
-        let (id, is_dir) = match content {
-            Content::File { id, .. } | Content::Shortcut { id, .. } => (id, false),
-            Content::Folder(id) => (id, true),
+        let node = source.attr.id;
+        let content = self.state.table().content(node);
+        let content = content.ok_or(StreamError::NotFound)?;
+        let trashed = match content {
+            Content::File { id, .. } | Content::Shortcut { id, .. } => {
+                Content::Trashed { id, dir: false }
+            }
+            Content::Folder(id) => Content::Trashed { id, dir: true },
             Content::Staged(key) => {
-                let target = self
+                let file = self.staged_file(&key).ok_or(StreamError::NotFound)?;
+                let changed = self
                     .state
                     .table()
                     .staged
                     .get(&key)
-                    .map(|s| s.file.target.clone());
-                match target {
-                    Some(StagedTarget::Existing { id, .. }) => {
-                        self.trash_item(&id, &parent).await?;
-                        self.drop_staged(&key)?;
-                        self.show_trashed(dir, trash_files, new_name, source.attr.id, id, false);
-                        return Ok(());
-                    }
+                    .is_some_and(super::Staging::dirty);
+                match file.target {
                     // An editor's temporary file, never uploaded.
-                    _ => {
+                    _ if is_ignored(&file.name) => {
                         self.drop_staged(&key)?;
                         self.state.table().invalidate(dir);
                         return Ok(());
+                    }
+                    StagedTarget::Existing { id, .. } if !changed => {
+                        self.drop_staged(&key)?;
+                        Content::Trashed { id, dir: false }
+                    }
+                    _ => {
+                        self.record(&key, true, |file| file.trashed = true)?;
+                        Content::Staged(key)
                     }
                 }
             }
             _ => return Err(StreamError::NotPermitted),
         };
-        self.trash_item(&id, &parent).await?;
-        self.show_trashed(dir, trash_files, new_name, source.attr.id, id, is_dir);
-        Ok(())
-    }
-
-    fn show_trashed(
-        &self,
-        from: NodeId,
-        trash_files: NodeId,
-        name: &str,
-        node: NodeId,
-        id: DriveItemId,
-        dir: bool,
-    ) {
+        if let Content::Trashed { id, .. } = &trashed {
+            self.trash_item(id, &self.folder_of(dir)?).await?;
+        }
         let mut table = self.state.table();
-        table.invalidate(from);
+        table.by_key.retain(|(d, _), n| *d != dir || *n != node);
+        table.invalidate(dir);
         // Same node: the kernel keeps the moved file's inode under its new name.
-        put_local(
-            &mut table,
-            trash_files,
-            name,
-            node,
-            Content::Trashed { id, dir },
-        );
+        put_local(&mut table, trash_files, new_name, node, trashed);
+        Ok(())
     }
 
     /// Moving something out of the desktop trash: restored from the Drive
@@ -224,11 +211,46 @@ where
                 .and_then(|c| c.iter().find(|(n, _)| n == name).map(|(_, id)| *id))
                 .and_then(|node| Some((node, table.content(node)?)))
         };
-        let Some((node, Content::Trashed { id, dir: is_dir })) = entry else {
-            return Err(StreamError::NotPermitted);
-        };
         let new_parent = self.folder_of(new_dir)?;
-        let token = self.tokens.access_token(self.account).await?;
+        let (node, id, is_dir) = match entry {
+            Some((node, Content::Trashed { id, dir })) => (node, id, dir),
+            Some((node, Content::Staged(key))) => {
+                // Not even uploaded yet.
+                let restored = self.record(&key, true, |file| {
+                    file.trashed = false;
+                    if let StagedTarget::New { parent, .. } = &mut file.target {
+                        *parent = new_parent.clone();
+                        new_name.clone_into(&mut file.name);
+                    }
+                })?;
+                let file = restored.ok_or(StreamError::NotFound)?;
+                let child = match &file.target {
+                    StagedTarget::New { .. } => format!("staged:{key}"),
+                    StagedTarget::Existing { id, .. } => {
+                        if let Some(item) = self.drive.known_item(id)
+                            && let Some(from) = item.parents.first()
+                        {
+                            let token = self.token_to_change().await?;
+                            let name = drive_name(new_name, &item.kind);
+                            self.drive
+                                .move_item(&token, id, from, &new_parent, &name)
+                                .await
+                                .map_err(AppError::Drive)?;
+                        }
+                        id.to_string()
+                    }
+                };
+                let mut table = self.state.table();
+                if let Some(children) = table.local_children.get_mut(&dir) {
+                    children.retain(|(n, _)| n != name);
+                }
+                table.by_key.insert((new_dir, child), node);
+                table.invalidate(new_dir);
+                return Ok(());
+            }
+            _ => return Err(StreamError::NotPermitted),
+        };
+        let token = self.token_to_change().await?;
         let item = self
             .drive
             .restore(&token, &id)

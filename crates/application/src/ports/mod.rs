@@ -17,7 +17,7 @@ pub use credentials::CredentialStore;
 pub use drive::{
     ChangedItems, DriveAccountInfo, DriveService, FileReader, ItemChange, UploadTarget,
 };
-pub use drive_index::{DriveIndex, IndexStatus};
+pub use drive_index::{DriveIndex, IndexStatus, LocalChange, QueuedChange};
 pub use error::PortError;
 pub use settings::SettingsRepository;
 pub use staging::{StagedFile, StagedTarget, StagingArea};

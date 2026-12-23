@@ -11,8 +11,8 @@ use astradrive_adapter_localfs::DiskStaging;
 use astradrive_adapter_sqlite::SqliteDriveIndex;
 use astradrive_application::ports::{PortError, StagingArea};
 use astradrive_application::streaming::{
-    Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, StreamConfig, StreamError, StreamState,
-    StreamingDrive, UpdateIndex, UploadOutcome, Uploads, Waiting,
+    Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, SendChanges, StreamConfig, StreamError,
+    StreamState, StreamingDrive, UpdateIndex, UploadOutcome, Uploads, Waiting,
 };
 use astradrive_domain::local_name::is_ignored;
 use astradrive_domain::{Account, StorageQuota};
@@ -27,6 +27,8 @@ const UPLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Folders listed at once in the background (stale ones, and subfolders
 /// listed ahead of being opened).
 const LISTING_WORKERS: usize = 4;
+/// Changes sent at once: Google slows down those who make many.
+const CHANGE_WORKERS: usize = 6;
 
 /// Something a mount did that is worth telling, already translated.
 #[derive(Debug, Clone)]
@@ -53,6 +55,12 @@ pub enum StreamEvent {
     Recovered {
         account: String,
     },
+    /// Drive refused a change to a folder or name: it is as before again.
+    ChangeUndone {
+        account: String,
+        name: String,
+        message: String,
+    },
     /// Uploading failed; the content is safe and will be retried.
     UploadFailed {
         account: String,
@@ -63,7 +71,7 @@ pub enum StreamEvent {
 
 pub type EventSink = Box<dyn Fn(StreamEvent) + Send + Sync>;
 
-type Drive = IndexedDrive<crate::GoogleDrive, Arc<SqliteDriveIndex>>;
+type Drive = IndexedDrive<crate::GoogleDrive, SqliteDriveIndex>;
 
 /// How a mount is doing.
 #[derive(Debug, Clone, Default)]
@@ -92,6 +100,8 @@ struct AccountStream {
     refresh: tokio::sync::Notify,
     /// Wake the tasks uploading what was written: small files, and large ones.
     uploads: [tokio::sync::Notify; 2],
+    /// Wakes the task sending changes to folders and names.
+    changes: tokio::sync::Notify,
     /// Wakes the task checking Drive for changes.
     check: tokio::sync::Notify,
     health: Mutex<Health>,
@@ -143,6 +153,12 @@ impl AccountStream {
         }
     }
 
+    /// Whether the last look at what changed in Drive worked.
+    fn up_to_date(&self) -> bool {
+        let health = self.health.lock();
+        health.is_ok_and(|h| h.last_check.is_some() && !h.offline && h.problem.is_none())
+    }
+
     /// Lets the background task list what browsing queued.
     fn wake_refresh(&self) {
         if self.fs().refresh_pending() {
@@ -163,15 +179,9 @@ impl AccountStream {
     /// Brings the index up to date and forgets the listings it changed.
     /// Failures are told once, until it works again.
     async fn update_index(&self) {
-        let index = &*self.services.local.index;
-        let result = UpdateIndex::new(
-            &self.services.tokens,
-            &self.services.drive,
-            index,
-            self.drive.local_changes(),
-        )
-        .execute(&self.account)
-        .await;
+        let result = UpdateIndex::new(&self.services.tokens, &self.drive)
+            .execute(&self.account)
+            .await;
         let account = self.account.email.to_string();
         let now = match &result {
             Ok(_) => Health {
@@ -199,6 +209,7 @@ impl AccountStream {
         };
         if let Ok(update) = &result {
             self.state.index_changed(update);
+            self.changes.notify_one();
             if before.offline || before.problem.is_some() {
                 self.state.retry_now();
                 self.wake_uploads();
@@ -214,6 +225,49 @@ impl AccountStream {
         }
     }
 
+    /// Makes in Drive what changed here, several changes at a time.
+    async fn send_changes(self: &Arc<Self>) {
+        let mut running = tokio::task::JoinSet::new();
+        // Whether another could be sent now, as far as is known.
+        let mut more = true;
+        loop {
+            while more && running.len() < CHANGE_WORKERS {
+                let stream = self.clone();
+                running.spawn(async move { stream.send_change().await });
+            }
+            match running.join_next().await {
+                // Those that waited for it can go now.
+                Some(Ok(Some(true))) => more = true,
+                Some(Ok(None)) => more = false,
+                // Whatever keeps them from being sent, the next index update
+                // meets as well, and tells.
+                Some(_) => break,
+                None => return,
+            }
+        }
+        while running.join_next().await.is_some() {}
+    }
+
+    /// Sends one change: whether that worked; `None` if there was none to send.
+    async fn send_change(&self) -> Option<bool> {
+        let changes = SendChanges::new(&self.services.tokens, &self.drive, &self.state);
+        let Ok(undone) = changes.next(&self.account).await? else {
+            return Some(false);
+        };
+        // In case all others found nothing just before, and for the files
+        // waiting for their folder.
+        self.changes.notify_one();
+        self.wake_uploads();
+        if let Some(undone) = undone {
+            (self.events)(StreamEvent::ChangeUndone {
+                account: self.account.email.to_string(),
+                name: undone.name,
+                message: self.i18n.app_error(&undone.error),
+            });
+        }
+        Some(true)
+    }
+
     /// Uploads what is ready. Being offline is no problem to tell the user
     /// about each time: only logged, once until an upload works again.
     async fn upload_pending(&self, which: Uploads, waiting: &mut bool) {
@@ -221,6 +275,8 @@ impl AccountStream {
             match result {
                 Ok(outcome) => {
                     *waiting = false;
+                    // The folder it is in may be waiting to be trashed.
+                    self.changes.notify_one();
                     self.log_outcome(name, outcome);
                 }
                 Err(e) if e.is_unreachable() => {
@@ -302,15 +358,21 @@ impl StreamBackend for AccountStream {
     }
 
     async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
-        self.fs().mkdir(dir, name).await
+        let entry = self.fs().mkdir(dir, name).await;
+        self.changes.notify_one();
+        entry
     }
 
     async fn unlink(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
-        self.fs().unlink(dir, name).await
+        let result = self.fs().unlink(dir, name).await;
+        self.changes.notify_one();
+        result
     }
 
     async fn rmdir(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
-        self.fs().rmdir(dir, name).await
+        let result = self.fs().rmdir(dir, name).await;
+        self.changes.notify_one();
+        result
     }
 
     async fn rename(
@@ -320,7 +382,9 @@ impl StreamBackend for AccountStream {
         new_dir: NodeId,
         new_name: &str,
     ) -> Result<(), StreamError> {
-        self.fs().rename(dir, name, new_dir, new_name).await?;
+        let result = self.fs().rename(dir, name, new_dir, new_name).await;
+        self.changes.notify_one();
+        result?;
         // Saving through a temporary file ends this way.
         self.wake_uploads();
         Ok(())
@@ -368,6 +432,7 @@ pub struct StreamMount {
     _mount: Mount,
     uploads: [tokio::task::JoinHandle<()>; 2],
     refresh: tokio::task::JoinHandle<()>,
+    changes: tokio::task::JoinHandle<()>,
     index: tokio::task::JoinHandle<()>,
     stream: Arc<AccountStream>,
 }
@@ -425,7 +490,9 @@ impl StreamMount {
     }
 
     pub fn waiting(&self) -> Waiting {
-        self.stream.state.waiting()
+        let mut waiting = self.stream.state.waiting();
+        waiting.files += self.stream.drive.queued();
+        waiting
     }
 }
 
@@ -435,6 +502,7 @@ impl Drop for StreamMount {
             task.abort();
         }
         self.refresh.abort();
+        self.changes.abort();
         self.index.abort();
     }
 }
@@ -457,7 +525,8 @@ pub fn mount(
         services.drive.clone(),
         services.local.index.clone(),
         account.id.clone(),
-    );
+    )
+    .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
     let stream = Arc::new(AccountStream {
         drive,
         services,
@@ -471,6 +540,7 @@ pub fn mount(
         preloaded: Mutex::default(),
         refresh: tokio::sync::Notify::new(),
         uploads: Default::default(),
+        changes: tokio::sync::Notify::new(),
         check: tokio::sync::Notify::new(),
         health: Mutex::default(),
     });
@@ -519,6 +589,17 @@ pub fn mount(
                 .await;
         }
     });
+    let changing = stream.clone();
+    // Woken first by the first index update: what is queued is sent knowing
+    // what changed in Drive meanwhile, and not while there is no connection.
+    let changes = tokio::spawn(async move {
+        loop {
+            changing.changes.notified().await;
+            if changing.up_to_date() {
+                changing.send_changes().await;
+            }
+        }
+    });
     let refreshing = stream.clone();
     let refresh = tokio::spawn(async move {
         loop {
@@ -530,6 +611,7 @@ pub fn mount(
         _mount: mount,
         uploads,
         refresh,
+        changes,
         index,
         stream,
     })

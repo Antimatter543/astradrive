@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::{Mutex, TryLockError};
 use std::time::SystemTime;
 
-use astradrive_application::ports::{DriveIndex, IndexStatus, ItemChange, PortError};
+use astradrive_application::ports::{
+    DriveIndex, IndexStatus, ItemChange, LocalChange, PortError, QueuedChange,
+};
 use astradrive_domain::{
     AccountId, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, ItemKind,
 };
@@ -57,6 +59,22 @@ CREATE TABLE IF NOT EXISTS index_local_names (
     item_id    TEXT NOT NULL,
     name       TEXT NOT NULL,
     PRIMARY KEY (account_id, folder_id, item_id)
+);
+-- Unlike the rest of this file, these two cannot be had from Drive again.
+CREATE TABLE IF NOT EXISTS queued_changes (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    folder     INTEGER NOT NULL,
+    change     TEXT NOT NULL,
+    parent_id  TEXT,
+    name       TEXT,
+    version    TEXT
+);
+CREATE TABLE IF NOT EXISTS spare_ids (
+    account_id TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    PRIMARY KEY (account_id, item_id)
 );
 ";
 
@@ -257,6 +275,79 @@ fn delete_account(tx: &Transaction<'_>, account: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Returns the folders whose content changed.
+fn apply(
+    tx: &Transaction<'_>,
+    account: &str,
+    changes: &[ItemChange],
+) -> rusqlite::Result<Vec<DriveItemId>> {
+    let mut folders = Vec::new();
+    for change in changes {
+        let (id, new) = match change {
+            ItemChange::Changed(item) => (&item.id, Some(item)),
+            ItemChange::Removed(id) => (id, None),
+        };
+        let old = get_item(tx, account, id)?;
+        if old.as_ref() == new {
+            continue;
+        }
+        folders.extend(old.iter().chain(new).flat_map(|i| i.parents.clone()));
+        delete_item(tx, account, id)?;
+        if let Some(item) = new {
+            insert_item(tx, account, item)?;
+        }
+    }
+    folders.sort();
+    folders.dedup();
+    Ok(folders)
+}
+
+fn change_columns(
+    change: &LocalChange,
+) -> (&'static str, Option<&str>, Option<&str>, Option<&str>) {
+    match change {
+        LocalChange::CreateFolder { parent, name } => {
+            ("create", Some(parent.as_str()), Some(name), None)
+        }
+        LocalChange::Move { to, name } => (
+            "move",
+            to.as_ref().map(DriveItemId::as_str),
+            name.as_deref(),
+            None,
+        ),
+        LocalChange::Trash { version } => ("trash", None, None, version.as_deref()),
+        LocalChange::RemoveFromMyDrive { parent } => ("remove", Some(parent.as_str()), None, None),
+        LocalChange::Restore => ("restore", None, None, None),
+    }
+}
+
+fn row_to_change(row: &Row<'_>) -> rusqlite::Result<QueuedChange> {
+    let kind: String = row.get(3)?;
+    let parent = row.get::<_, Option<String>>(4)?.map(DriveItemId::new);
+    let name: Option<String> = row.get(5)?;
+    // Always there where it is needed, as written by `change_columns`.
+    let needed = || parent.clone().ok_or(rusqlite::Error::InvalidQuery);
+    let change = match kind.as_str() {
+        "create" => LocalChange::CreateFolder {
+            parent: needed()?,
+            name: name.unwrap_or_default(),
+        },
+        "move" => LocalChange::Move { to: parent, name },
+        "trash" => LocalChange::Trash {
+            version: row.get(6)?,
+        },
+        "remove" => LocalChange::RemoveFromMyDrive { parent: needed()? },
+        "restore" => LocalChange::Restore,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(QueuedChange {
+        seq: row.get(0)?,
+        id: DriveItemId::new(row.get::<_, String>(1)?),
+        folder: row.get(2)?,
+        change,
+    })
+}
+
 impl DriveIndex for SqliteDriveIndex {
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError> {
         self.read(|c| {
@@ -305,22 +396,7 @@ impl DriveIndex for SqliteDriveIndex {
     ) -> Result<Vec<DriveItemId>, PortError> {
         let account = account.as_str();
         self.write(|tx| {
-            let mut folders = Vec::new();
-            for change in changes {
-                let (id, new) = match change {
-                    ItemChange::Changed(item) => (&item.id, Some(item)),
-                    ItemChange::Removed(id) => (id, None),
-                };
-                let old = get_item(&tx, account, id)?;
-                if old.as_ref() == new {
-                    continue;
-                }
-                folders.extend(old.iter().chain(new).flat_map(|i| i.parents.clone()));
-                delete_item(&tx, account, id)?;
-                if let Some(item) = new {
-                    insert_item(&tx, account, item)?;
-                }
-            }
+            let folders = apply(&tx, account, changes)?;
             if let Some(cursor) = cursor {
                 tx.execute(
                     "UPDATE index_status SET cursor = ?2 WHERE account_id = ?1",
@@ -328,8 +404,6 @@ impl DriveIndex for SqliteDriveIndex {
                 )?;
             }
             tx.commit()?;
-            folders.sort();
-            folders.dedup();
             Ok(folders)
         })
     }
@@ -424,6 +498,101 @@ impl DriveIndex for SqliteDriveIndex {
                 }
             }
             tx.commit()
+        })
+    }
+
+    fn queued(&self, account: &AccountId) -> Result<Vec<QueuedChange>, PortError> {
+        self.read(|c| {
+            c.prepare_cached(
+                "SELECT seq, item_id, folder, change, parent_id, name, version
+                 FROM queued_changes WHERE account_id = ?1 ORDER BY seq",
+            )?
+            .query_map(params![account.as_str()], row_to_change)?
+            .collect()
+        })
+    }
+
+    fn queue(
+        &self,
+        account: &AccountId,
+        queued: &QueuedChange,
+        now: &ItemChange,
+    ) -> Result<i64, PortError> {
+        let account = account.as_str();
+        let (change, parent, name, version) = change_columns(&queued.change);
+        self.write(|tx| {
+            tx.prepare_cached(
+                "INSERT INTO queued_changes
+                 (account_id, item_id, folder, change, parent_id, name, version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(params![
+                account,
+                queued.id.as_str(),
+                queued.folder,
+                change,
+                parent,
+                name,
+                version
+            ])?;
+            let seq = tx.last_insert_rowid();
+            apply(&tx, account, std::slice::from_ref(now))?;
+            tx.commit()?;
+            Ok(seq)
+        })
+    }
+
+    fn settle(
+        &self,
+        account: &AccountId,
+        seq: i64,
+        now: &ItemChange,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        self.write(|tx| {
+            tx.prepare_cached("DELETE FROM queued_changes WHERE seq = ?1")?
+                .execute(params![seq])?;
+            let folders = apply(&tx, account.as_str(), std::slice::from_ref(now))?;
+            tx.commit()?;
+            Ok(folders)
+        })
+    }
+
+    fn add_spare_ids(&self, account: &AccountId, ids: &[DriveItemId]) -> Result<(), PortError> {
+        self.write(|tx| {
+            for id in ids {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO spare_ids (account_id, item_id) VALUES (?1, ?2)",
+                )?
+                .execute(params![account.as_str(), id.as_str()])?;
+            }
+            tx.commit()
+        })
+    }
+
+    fn spare_ids(&self, account: &AccountId) -> Result<usize, PortError> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM spare_ids WHERE account_id = ?1",
+                params![account.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .map(|count| usize::try_from(count).unwrap_or(0))
+    }
+
+    fn take_spare_id(&self, account: &AccountId) -> Result<Option<DriveItemId>, PortError> {
+        self.write(|tx| {
+            let id: Option<String> = tx
+                .query_row(
+                    "DELETE FROM spare_ids WHERE rowid =
+                     (SELECT rowid FROM spare_ids WHERE account_id = ?1 LIMIT 1)
+                     RETURNING item_id",
+                    params![account.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(id.map(DriveItemId::new))
         })
     }
 
@@ -670,5 +839,66 @@ mod tests {
         index.forget(&ana).unwrap();
         assert!(index.local_names(&ana, &other).unwrap().is_empty());
         assert_eq!(index.local_names(&bob, &docs).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queued_changes_and_spare_ids_survive_a_restart_and_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite3");
+        let account = AccountId::new("1");
+        let id = DriveItemId::new;
+        let changes = [
+            LocalChange::CreateFolder {
+                parent: id("root"),
+                name: "New".into(),
+            },
+            LocalChange::Move {
+                to: None,
+                name: Some("Other".into()),
+            },
+            LocalChange::Move {
+                to: Some(id("b")),
+                name: None,
+            },
+            LocalChange::Trash {
+                version: Some("v1".into()),
+            },
+            LocalChange::Trash { version: None },
+            LocalChange::RemoveFromMyDrive { parent: id("root") },
+            LocalChange::Restore,
+        ];
+        let index = SqliteDriveIndex::open(&path).unwrap();
+        let mut queued = Vec::new();
+        for (n, change) in changes.into_iter().enumerate() {
+            let mut one = QueuedChange {
+                seq: 0,
+                id: DriveItemId::new(format!("item-{n}")),
+                folder: n % 2 == 0,
+                change,
+            };
+            let now = ItemChange::Removed(one.id.clone());
+            one.seq = index.queue(&account, &one, &now).unwrap();
+            queued.push(one);
+        }
+        index
+            .add_spare_ids(&account, &[id("spare-1"), id("spare-2")])
+            .unwrap();
+        drop(index);
+
+        let index = SqliteDriveIndex::open(&path).unwrap();
+        index
+            .rebuild(&account, &[], &[], "1", SystemTime::now())
+            .unwrap();
+        index.forget(&account).unwrap();
+        assert_eq!(index.queued(&account).unwrap(), queued);
+        assert_eq!(index.queued(&AccountId::new("2")).unwrap(), []);
+        let first = index.take_spare_id(&account).unwrap().unwrap();
+        let second = index.take_spare_id(&account).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(index.take_spare_id(&account).unwrap(), None);
+
+        let now = ItemChange::Removed(queued[0].id.clone());
+        index.settle(&account, queued[0].seq, &now).unwrap();
+        assert_eq!(index.queued(&account).unwrap(), queued[1..]);
     }
 }

@@ -6,6 +6,7 @@ AstraDrive does for Linux what Google Drive for desktop does for Windows:
 
 - **Your whole Drive in one folder** (`~/GoogleDrive/<email>`), My Drive and shared drives, for several accounts. Files download when you open them, so it takes almost no space.
 - **Available offline**: mark files, folders, or all of My Drive to keep them on the computer. You can edit them without internet; changes upload when you reconnect.
+- **Instant folders**: creating, renaming, moving and deleting happen at once, with or without internet, and reach Google in the background.
 - **Automatic both ways**: saving uploads the file, and changes made elsewhere show up within seconds.
 - **In your desktop**: a tray icon with the current status, and in Dolphin (KDE) status icons on files plus *Available Offline*, *Online Only* and *Open in Google Drive* in the right-click menu.
 - **A command line** for everything the app does: `astradrive --help`.
@@ -46,7 +47,6 @@ Open AstraDrive and sign in. From then on it starts with your session; *Preferen
 ## Limits
 
 - Google Docs, Sheets and Slides are links that open in the browser; they cannot be edited offline.
-- Renaming, moving, deleting and creating folders needs a connection. Editing files does not.
 - "Shared with me", Drive shortcuts and files their owner does not let you download are not shown.
 - The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
 

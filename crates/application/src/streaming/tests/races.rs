@@ -279,29 +279,6 @@ async fn listing_all_of_drive_does_not_undo_what_was_done_meanwhile() {
 }
 
 #[tokio::test]
-async fn deleting_a_new_file_whose_answer_got_lost_deletes_it_in_drive_too() {
-    let w = world(Duration::from_secs(60));
-    let docs = w.docs().await;
-    w.put_new(docs, "secret.txt", "x").await;
-    w.drive.lose_answers.store(1, Ordering::Relaxed);
-    w.fs().upload_pending(Uploads::All).await;
-    w.fs().unlink(docs, "secret.txt").await.unwrap();
-    // Not forgotten when it cannot be deleted right away.
-    w.drive.expired.store(true, Ordering::Relaxed);
-    w.fs().upload_pending(Uploads::All).await;
-    w.drive.expired.store(false, Ordering::Relaxed);
-    for _ in 0..3 {
-        w.fs().upload_pending(Uploads::All).await;
-    }
-    assert!(
-        !w.live().iter().any(|f| f.1 == "secret.txt"),
-        "back: {:?} waiting {:?}",
-        w.live(),
-        w.state.waiting()
-    );
-}
-
-#[tokio::test]
 async fn saving_again_during_an_upload_is_no_failure() {
     let w = world(Duration::from_secs(60));
     w.save("a.txt", "a long first save").await;

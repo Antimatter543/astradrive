@@ -39,6 +39,8 @@ struct MetaFile {
     sent: Option<String>,
     #[serde(default)]
     complete: bool,
+    #[serde(default)]
+    trashed: bool,
 }
 
 /// Content without details is only removed once this old: a mount in another
@@ -110,6 +112,7 @@ impl DiskStaging {
             .unwrap_or(u64::MAX),
             sent: file.sent.clone(),
             complete: file.complete,
+            trashed: file.trashed,
         };
         let path = self.path(&file.key, "json");
         let tmp = path.with_extension("json.tmp");
@@ -147,6 +150,7 @@ fn load_meta(path: &Path) -> io::Result<StagedFile> {
         modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(meta.modified_nanos),
         sent: meta.sent,
         complete: meta.complete,
+        trashed: meta.trashed,
     })
 }
 
@@ -263,6 +267,7 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789),
             sent: Some("sent".into()),
             complete: true,
+            trashed: true,
         }
     }
 

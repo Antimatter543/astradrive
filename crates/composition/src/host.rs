@@ -621,6 +621,20 @@ fn stream_events(reporter: Arc<Reporter>, i18n: Localizer) -> crate::stream::Eve
                 account,
             });
         }
+        StreamEvent::ChangeUndone {
+            account,
+            name,
+            message,
+        } => {
+            let title = i18n.tr_args("notify-change-undone-title", [("name", name.into())]);
+            (reporter.log)(format!("{account}: {title}: {message}"));
+            (reporter.notify)(Notice {
+                kind: NoticeKind::Problem,
+                title,
+                body: message,
+                account,
+            });
+        }
         StreamEvent::UploadFailed {
             account,
             name,
@@ -765,7 +779,7 @@ mod tests {
             describe(&i18n, &status)
         };
         assert!(status(STATE_IDLE, 0, &[]).starts_with("Up to date"));
-        assert!(status(STATE_SYNCING, 2, &[]).starts_with("Uploading 2 files"));
+        assert!(status(STATE_SYNCING, 2, &[]).starts_with("Sending 2 changes"));
         let downloading = HostStatus {
             state: STATE_SYNCING.into(),
             downloading: 3 << 20,
@@ -774,7 +788,7 @@ mod tests {
         let downloading = describe(&i18n, &downloading);
         assert_eq!(downloading, "Downloading offline files · 3 MB left");
         let offline = status(STATE_OFFLINE, 1, &[]);
-        assert!(offline.contains("1 file will be uploaded"), "{offline}");
+        assert!(offline.contains("1 change will be sent"), "{offline}");
         let failing = status(STATE_IDLE, 0, &["sign in again"]);
         assert!(!failing.contains("Up to date"), "{failing}");
         assert!(failing.contains("sign in again"), "{failing}");

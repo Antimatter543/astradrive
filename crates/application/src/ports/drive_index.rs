@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use astradrive_domain::{AccountId, Drive, DriveItem, DriveItemId};
@@ -15,10 +14,38 @@ pub struct IndexStatus {
     pub built: SystemTime,
 }
 
+/// What is to happen to an item in Drive, done here already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalChange {
+    /// The item is a new folder.
+    CreateFolder { parent: DriveItemId, name: String },
+    /// What is `None` stays as it is in Drive, whatever that is by then.
+    Move {
+        to: Option<DriveItemId>,
+        name: Option<String>,
+    },
+    /// `version`: what a file held when it was deleted here.
+    Trash { version: Option<String> },
+    /// Of someone else's item.
+    RemoveFromMyDrive { parent: DriveItemId },
+    /// Out of the trash.
+    Restore,
+}
+
+/// A change made on this computer that waits to be made in Drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedChange {
+    /// Grows with each change of any account.
+    pub seq: i64,
+    pub id: DriveItemId,
+    pub folder: bool,
+    pub change: LocalChange,
+}
+
 /// A local copy of the metadata of every item in an account's Drive (no
 /// content), so its folders can be listed without asking Drive. Kept up to
 /// date from Drive's change feed and by what this computer changes there.
-pub trait DriveIndex: Sync {
+pub trait DriveIndex: Send + Sync {
     /// `None` until the whole Drive was listed into it once.
     fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError>;
 
@@ -77,73 +104,37 @@ pub trait DriveIndex: Sync {
         names: &HashMap<DriveItemId, String>,
     ) -> Result<(), PortError>;
 
-    /// Deletes the account's index (when the account is removed).
+    /// Changes waiting to be made in Drive, oldest first.
+    fn queued(&self, account: &AccountId) -> Result<Vec<QueuedChange>, PortError>;
+
+    /// Adds a change to them (its `seq` is ignored) and records how the item
+    /// is `now`: both or neither, and on disk when this returns. Returns its
+    /// `seq`.
+    fn queue(
+        &self,
+        account: &AccountId,
+        change: &QueuedChange,
+        now: &ItemChange,
+    ) -> Result<i64, PortError>;
+
+    /// Takes a change off them, records how the item is `now`, and returns
+    /// what [`apply`](Self::apply) does.
+    fn settle(
+        &self,
+        account: &AccountId,
+        seq: i64,
+        now: &ItemChange,
+    ) -> Result<Vec<DriveItemId>, PortError>;
+
+    /// Keeps ids for items created while Drive cannot be asked for them.
+    fn add_spare_ids(&self, account: &AccountId, ids: &[DriveItemId]) -> Result<(), PortError>;
+
+    fn spare_ids(&self, account: &AccountId) -> Result<usize, PortError>;
+
+    /// One of them, never given again.
+    fn take_spare_id(&self, account: &AccountId) -> Result<Option<DriveItemId>, PortError>;
+
+    /// Deletes the account's index (when the account is removed), except for
+    /// what waits to be made in Drive.
     fn forget(&self, account: &AccountId) -> Result<(), PortError>;
-}
-
-impl<T: DriveIndex + Send> DriveIndex for Arc<T> {
-    fn status(&self, account: &AccountId) -> Result<Option<IndexStatus>, PortError> {
-        (**self).status(account)
-    }
-
-    fn rebuild(
-        &self,
-        account: &AccountId,
-        drives: &[Drive],
-        items: &[DriveItem],
-        cursor: &str,
-        built: SystemTime,
-    ) -> Result<(), PortError> {
-        (**self).rebuild(account, drives, items, cursor, built)
-    }
-
-    fn apply(
-        &self,
-        account: &AccountId,
-        changes: &[ItemChange],
-        cursor: Option<&str>,
-    ) -> Result<Vec<DriveItemId>, PortError> {
-        (**self).apply(account, changes, cursor)
-    }
-
-    fn set_drives(&self, account: &AccountId, drives: &[Drive]) -> Result<(), PortError> {
-        (**self).set_drives(account, drives)
-    }
-
-    fn drives(&self, account: &AccountId) -> Result<Vec<Drive>, PortError> {
-        (**self).drives(account)
-    }
-
-    fn item(&self, account: &AccountId, id: &DriveItemId) -> Result<Option<DriveItem>, PortError> {
-        (**self).item(account, id)
-    }
-
-    fn children(
-        &self,
-        account: &AccountId,
-        folder: &DriveItemId,
-    ) -> Result<Vec<DriveItem>, PortError> {
-        (**self).children(account, folder)
-    }
-
-    fn local_names(
-        &self,
-        account: &AccountId,
-        folder: &DriveItemId,
-    ) -> Result<HashMap<DriveItemId, String>, PortError> {
-        (**self).local_names(account, folder)
-    }
-
-    fn set_local_names(
-        &self,
-        account: &AccountId,
-        folder: &DriveItemId,
-        names: &HashMap<DriveItemId, String>,
-    ) -> Result<(), PortError> {
-        (**self).set_local_names(account, folder, names)
-    }
-
-    fn forget(&self, account: &AccountId) -> Result<(), PortError> {
-        (**self).forget(account)
-    }
 }

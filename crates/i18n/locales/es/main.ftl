@@ -31,12 +31,12 @@ status-checked-ago = { $minutes ->
 status-starting = Iniciando…
 status-offline = Sin conexión
 status-offline-waiting = { $count ->
-    [one] Sin conexión · 1 archivo se subirá al reconectar
-   *[other] Sin conexión · { $count } archivos se subirán al reconectar
+    [one] Sin conexión · 1 cambio se enviará al reconectar
+   *[other] Sin conexión · { $count } cambios se enviarán al reconectar
 }
 status-uploading = { $count ->
-    [one] Subiendo 1 archivo…
-   *[other] Subiendo { $count } archivos…
+    [one] Enviando 1 cambio…
+   *[other] Enviando { $count } cambios…
 }
 status-problem = Problema con { $email }: { $message }
 
@@ -54,6 +54,7 @@ notify-conflict-title = { $count ->
 notify-problem-title = No se pudo sincronizar { $email }
 notify-mount-failed-title = No se pudo abrir la carpeta de Google Drive de { $email }
 notify-upload-failed-title = Aún no se pudo subir «{ $name }»
+notify-change-undone-title = Google Drive no aceptó un cambio en «{ $name }»; se deshizo
 notify-background-title = AstraDrive sigue sincronizando
 notify-background-body = Ábrelo de nuevo desde tus aplicaciones para verlo. Para dejar de sincronizar, elige Salir en su menú.
 
@@ -227,7 +228,7 @@ error-invalid-sync-root = La carpeta de sincronización debe ser una ruta absolu
 error-dbus = No se pudo usar el bus de la sesión (D-Bus): { $details }
 error-mount = No se pudo mostrar Google Drive en { $path }: { $details }
 error-pending-uploads = { $count ->
-    [one] 1 archivo guardado aquí aún no está en Google Drive. Vuelve a intentarlo cuando se haya subido.
-   *[other] { $count } archivos guardados aquí aún no están en Google Drive. Vuelve a intentarlo cuando se hayan subido.
+    [one] 1 cambio hecho aquí aún no está en Google Drive. Vuelve a intentarlo cuando se haya enviado.
+   *[other] { $count } cambios hechos aquí aún no están en Google Drive. Vuelve a intentarlo cuando se hayan enviado.
 }
 error-mount-not-empty = La carpeta { $path } no está vacía, así que Google Drive no se puede mostrar allí. Mueve su contenido a otro lugar.

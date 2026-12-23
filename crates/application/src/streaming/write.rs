@@ -9,6 +9,7 @@
 //! - Opening a file for writing copies it to the staging area, but the copy
 //!   counts as a change (uploaded, also after a restart) only from the first
 //!   write: until then it may be incomplete, and it is dropped on close.
+//! - Folders and names change here first, and later in Drive: see `queue.rs`.
 //! - Deleting trashes (or, for others' items, removes from My Drive).
 //! - Editors' temporary files are never uploaded; renaming one over a file
 //!   uploads its content as a new version of that file, which keeps its
@@ -26,8 +27,8 @@ use super::{
 };
 use crate::AppError;
 use crate::ports::{
-    Authenticator, BlockCache, CredentialStore, DriveService, PortError, SettingsRepository,
-    StagedFile, StagedTarget, StagingArea,
+    AccessToken, Authenticator, BlockCache, CredentialStore, DriveService, PortError,
+    SettingsRepository, StagedFile, StagedTarget, StagingArea,
 };
 
 impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
@@ -141,6 +142,7 @@ where
             modified: SystemTime::now(),
             sent: None,
             complete: false,
+            trashed: false,
         };
         self.staging.create(&file).map_err(AppError::Storage)?;
         let mut table = self.state.table();
@@ -224,6 +226,7 @@ where
                             modified: modified.unwrap_or_else(SystemTime::now),
                             sent: None,
                             complete: true,
+                            trashed: false,
                         };
                         table.staged.insert(key.clone(), Staging::new(file, len));
                     }
@@ -390,10 +393,11 @@ where
             return result;
         }
         let parent = self.folder_of(dir)?;
-        let token = self.tokens.access_token(self.account).await?;
+        let token = self.token_to_change().await?;
+        let id = self.new_id(&token).await?;
         let item = self
             .drive
-            .create_folder(&token, &parent, name)
+            .create_folder(&token, &id, &parent, name)
             .await
             .map_err(AppError::Drive)?;
         let mut table = self.state.table();
@@ -591,7 +595,7 @@ where
             }
         }
         let name_in_drive = drive_name(new_name, &kind);
-        let token = self.tokens.access_token(self.account).await?;
+        let token = self.token_to_change().await?;
         self.drive
             .move_item(&token, &drive_id, &old_parent, &new_parent, &name_in_drive)
             .await
@@ -639,10 +643,10 @@ where
             }
         })?;
         let file = recorded.ok_or(StreamError::NotFound)?;
-        let mut table = self.state.table();
-        if existing {
-            table.orphans.extend(before.and_then(maybe_in_drive));
+        if existing && let Some(id) = before.and_then(maybe_in_drive) {
+            self.drive.trash_if_there(&id).map_err(AppError::Storage)?;
         }
+        let mut table = self.state.table();
         let child = match &file.target {
             StagedTarget::Existing { id, .. } => id.to_string(),
             StagedTarget::New { .. } => format!("staged:{key}"),
@@ -745,8 +749,11 @@ where
         id: &DriveItemId,
         parent: &DriveItemId,
     ) -> Result<(), StreamError> {
-        let token = self.tokens.access_token(self.account).await?;
-        let item = self.drive.item(&token, id).await.map_err(AppError::Drive)?;
+        let token = self.token_to_change().await?;
+        let item = match self.drive.known_item(id) {
+            Some(item) => item,
+            None => self.drive.item(&token, id).await.map_err(AppError::Drive)?,
+        };
         if item.capabilities.trash {
             self.drive
                 .trash(&token, id)
@@ -763,19 +770,33 @@ where
         Ok(())
     }
 
+    /// The token for changing folders and names: an empty one where that is
+    /// queued, as none could be had without internet.
+    pub(super) async fn token_to_change(&self) -> Result<AccessToken, AppError> {
+        if self.drive.queues_changes() {
+            return Ok(AccessToken::new(""));
+        }
+        self.tokens.access_token(self.account).await
+    }
+
     pub(super) fn drop_staged(&self, key: &str) -> Result<(), StreamError> {
         // Its details must not be saved again while it goes.
         let _details = self.state.details();
-        {
+        let dropped = {
             let mut table = self.state.table();
-            if let Some(staging) = table.staged.remove(key) {
-                if let StagedTarget::Existing { id, .. } = &staging.file.target
-                    && table.staged_by_drive.get(id).is_some_and(|k| k == key)
-                {
-                    table.staged_by_drive.remove(id);
-                }
-                table.orphans.extend(maybe_in_drive(staging.file));
+            let dropped = table.staged.remove(key).map(|staging| staging.file);
+            if let Some(StagedFile {
+                target: StagedTarget::Existing { id, .. },
+                ..
+            }) = &dropped
+                && table.staged_by_drive.get(id).is_some_and(|k| k == key)
+            {
+                table.staged_by_drive.remove(id);
             }
+            dropped
+        };
+        if let Some(id) = dropped.and_then(maybe_in_drive) {
+            self.drive.trash_if_there(&id).map_err(AppError::Storage)?;
         }
         self.staging.remove(key).map_err(AppError::Storage)?;
         Ok(())

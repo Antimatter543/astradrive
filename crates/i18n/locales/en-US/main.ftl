@@ -31,12 +31,12 @@ status-checked-ago = { $minutes ->
 status-starting = Starting…
 status-offline = Offline
 status-offline-waiting = { $count ->
-    [one] Offline · 1 file will be uploaded once connected
-   *[other] Offline · { $count } files will be uploaded once connected
+    [one] Offline · 1 change will be sent once connected
+   *[other] Offline · { $count } changes will be sent once connected
 }
 status-uploading = { $count ->
-    [one] Uploading 1 file…
-   *[other] Uploading { $count } files…
+    [one] Sending 1 change…
+   *[other] Sending { $count } changes…
 }
 status-problem = Problem with { $email }: { $message }
 
@@ -54,6 +54,7 @@ notify-conflict-title = { $count ->
 notify-problem-title = Could not sync { $email }
 notify-mount-failed-title = Could not open the Google Drive folder of { $email }
 notify-upload-failed-title = Could not upload “{ $name }” yet
+notify-change-undone-title = Google Drive did not accept a change to “{ $name }”; it was undone
 notify-background-title = AstraDrive is still syncing
 notify-background-body = Open it again from your apps to see it. To stop syncing, choose Quit in its menu.
 
@@ -227,7 +228,7 @@ error-invalid-sync-root = The sync folder must be an absolute path: { $path }
 error-dbus = Could not use the session bus (D-Bus): { $details }
 error-mount = Could not show Google Drive in { $path }: { $details }
 error-pending-uploads = { $count ->
-    [one] 1 file saved here is not in Google Drive yet. Try again once it is uploaded.
-   *[other] { $count } files saved here are not in Google Drive yet. Try again once they are uploaded.
+    [one] 1 change made here is not in Google Drive yet. Try again once it is.
+   *[other] { $count } changes made here are not in Google Drive yet. Try again once they are.
 }
 error-mount-not-empty = The folder { $path } is not empty, so Google Drive cannot be shown there. Move its content elsewhere.

@@ -13,8 +13,8 @@ use astradrive_domain::{
 use crate::ports::{
     AccessGrant, AccessToken, AccountRepository, Authenticator, AuthorizedTokens, BlockCache,
     BlockKey, ChangedItems, CredentialStore, DriveAccountInfo, DriveIndex, DriveService,
-    FileReader, IndexStatus, ItemChange, PendingAuthorization, PortError, RefreshToken,
-    SettingsRepository, StagedFile, StagingArea, UploadTarget,
+    FileReader, IndexStatus, ItemChange, PendingAuthorization, PortError, QueuedChange,
+    RefreshToken, SettingsRepository, StagedFile, StagingArea, UploadTarget,
 };
 
 #[derive(Default)]
@@ -350,6 +350,17 @@ impl FakeDrive {
         state.bin.remove(&DriveItemId::new(id));
     }
 
+    /// Items in a folder.
+    pub fn inside(&self, folder: &str) -> Vec<DriveItem> {
+        let folder = DriveItemId::new(folder);
+        let state = self.state();
+        let items = state.items.values();
+        items
+            .filter(|i| i.parents.contains(&folder))
+            .cloned()
+            .collect()
+    }
+
     /// Every file not in the trash, itself or through a folder it is in, as
     /// (folder, name, content).
     pub fn live_files(&self) -> Vec<(String, String, String)> {
@@ -668,14 +679,21 @@ impl DriveService for FakeDrive {
     async fn create_folder(
         &self,
         token: &AccessToken,
+        id: &DriveItemId,
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
         self.check(token)?;
         let mut state = self.state();
+        if state.items.contains_key(id) || state.bin.contains_key(id) {
+            return Err(PortError::new("409: an item with this id exists"));
+        }
+        if !state.items.contains_key(parent) && parent.as_str() != "root" {
+            return Err(PortError::not_found("no such folder"));
+        }
         let modified = state.tick();
         let item = DriveItem {
-            id: state.new_id(),
+            id: id.clone(),
             name: name.into(),
             kind: ItemKind::Folder,
             modified,
@@ -683,7 +701,8 @@ impl DriveService for FakeDrive {
             capabilities: Capabilities::default(),
         };
         state.items.insert(item.id.clone(), item.clone());
-        Ok(item)
+        drop(state);
+        self.answer(item)
     }
 
     async fn upload<R: FileReader>(
@@ -788,7 +807,7 @@ impl DriveService for FakeDrive {
     async fn new_ids(&self, token: &AccessToken) -> Result<Vec<DriveItemId>, PortError> {
         self.check(token)?;
         let mut state = self.state();
-        Ok((0..3).map(|_| state.new_id()).collect())
+        Ok((0..50).map(|_| state.new_id()).collect())
     }
 
     async fn move_item(
@@ -801,6 +820,17 @@ impl DriveService for FakeDrive {
     ) -> Result<DriveItem, PortError> {
         self.check(token)?;
         let mut state = self.state();
+        let mut above = Some(to.clone());
+        while let Some(at) = above {
+            if at == *id {
+                return Err(PortError::new("403: a folder cannot be inside itself"));
+            }
+            let parent = state.items.get(&at).and_then(|i| i.parents.first());
+            above = parent.cloned();
+        }
+        if to.as_str() != "root" && !state.items.contains_key(to) {
+            return Err(PortError::not_found("no such folder"));
+        }
         state.version += 1;
         let item = state
             .items
@@ -811,7 +841,9 @@ impl DriveService for FakeDrive {
         }
         item.parents = vec![to.clone()];
         item.name = name.into();
-        Ok(item.clone())
+        let item = item.clone();
+        drop(state);
+        self.answer(item)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
@@ -900,6 +932,17 @@ impl DriveService for FakeDrive {
 }
 
 impl FakeDrive {
+    /// Unless it is to get lost.
+    fn answer(&self, item: DriveItem) -> Result<DriveItem, PortError> {
+        let lost = self
+            .lose_answers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        match lost {
+            Ok(_) => Err(PortError::unreachable("connection reset by peer")),
+            Err(_) => Ok(item),
+        }
+    }
+
     fn get_unlocked<'s>(
         &self,
         state: &'s DriveState,
@@ -1094,6 +1137,8 @@ struct IndexedAccount {
     items: BTreeMap<DriveItemId, DriveItem>,
     /// Kept across rebuilds, as the real index does.
     local_names: HashMap<DriveItemId, HashMap<DriveItemId, String>>,
+    queued: Vec<QueuedChange>,
+    spare_ids: Vec<DriveItemId>,
 }
 
 impl InMemoryIndex {
@@ -1128,10 +1173,7 @@ impl DriveIndex for InMemoryIndex {
         built: SystemTime,
     ) -> Result<(), PortError> {
         let mut accounts = self.accounts()?;
-        let local_names = accounts
-            .remove(account)
-            .map(|a| a.local_names)
-            .unwrap_or_default();
+        let before = accounts.remove(account).unwrap_or_default();
         accounts.insert(
             account.clone(),
             IndexedAccount {
@@ -1141,7 +1183,7 @@ impl DriveIndex for InMemoryIndex {
                 }),
                 drives: drives.to_vec(),
                 items: items.iter().map(|i| (i.id.clone(), i.clone())).collect(),
-                local_names,
+                ..before
             },
         );
         Ok(())
@@ -1243,6 +1285,62 @@ impl DriveIndex for InMemoryIndex {
             recorded.insert(folder.clone(), names.clone());
         }
         Ok(())
+    }
+
+    fn queued(&self, account: &AccountId) -> Result<Vec<QueuedChange>, PortError> {
+        let accounts = self.accounts()?;
+        Ok(accounts
+            .get(account)
+            .map(|a| a.queued.clone())
+            .unwrap_or_default())
+    }
+
+    fn queue(
+        &self,
+        account: &AccountId,
+        change: &QueuedChange,
+        now: &ItemChange,
+    ) -> Result<i64, PortError> {
+        self.apply(account, std::slice::from_ref(now), None)?;
+        let mut accounts = self.accounts()?;
+        let queued = &mut accounts.entry(account.clone()).or_default().queued;
+        let seq = queued.last().map_or(1, |last| last.seq + 1);
+        queued.push(QueuedChange {
+            seq,
+            ..change.clone()
+        });
+        Ok(seq)
+    }
+
+    fn settle(
+        &self,
+        account: &AccountId,
+        seq: i64,
+        now: &ItemChange,
+    ) -> Result<Vec<DriveItemId>, PortError> {
+        if let Some(indexed) = self.accounts()?.get_mut(account) {
+            indexed.queued.retain(|q| q.seq != seq);
+        }
+        self.apply(account, std::slice::from_ref(now), None)
+    }
+
+    fn add_spare_ids(&self, account: &AccountId, ids: &[DriveItemId]) -> Result<(), PortError> {
+        let mut accounts = self.accounts()?;
+        let indexed = accounts.entry(account.clone()).or_default();
+        indexed.spare_ids.extend_from_slice(ids);
+        Ok(())
+    }
+
+    fn spare_ids(&self, account: &AccountId) -> Result<usize, PortError> {
+        Ok(self
+            .accounts()?
+            .get(account)
+            .map_or(0, |a| a.spare_ids.len()))
+    }
+
+    fn take_spare_id(&self, account: &AccountId) -> Result<Option<DriveItemId>, PortError> {
+        let mut accounts = self.accounts()?;
+        Ok(accounts.get_mut(account).and_then(|a| a.spare_ids.pop()))
     }
 
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {

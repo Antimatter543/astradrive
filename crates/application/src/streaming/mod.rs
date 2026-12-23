@@ -14,6 +14,7 @@
 //! `Offline` resolves paths the same way.
 
 mod index;
+mod queue;
 mod status;
 mod trash_dir;
 mod upload;
@@ -39,6 +40,7 @@ use crate::ports::{
 use crate::{AppError, TokenProvider};
 
 pub use index::{IndexUpdate, IndexedDrive, REBUILD_INTERVAL, UpdateIndex};
+pub use queue::{SendChanges, Undone};
 pub use status::{FileState, FileStatus, Pinned};
 pub use upload::{UploadOutcome, Uploads};
 
@@ -281,9 +283,6 @@ struct Table {
     usable_folders: HashMap<DriveItemId, Instant>,
     /// Ids for the next new files.
     reserved_ids: Vec<DriveItemId>,
-    /// Files that may be in Drive though what they were for is gone (deleted
-    /// here before Drive's answer came): to trash.
-    orphans: Vec<DriveItemId>,
     /// When each file read was last seen at the version shown.
     checked: HashMap<DriveItemId, Instant>,
     /// Children that exist only on this computer, per folder.
@@ -527,6 +526,20 @@ impl StreamState {
             }
         }
         waiting
+    }
+
+    /// Where files are that are not uploaded yet: the folders new ones go to,
+    /// and the edited ones themselves.
+    fn unsent(&self) -> Vec<DriveItemId> {
+        let table = self.table();
+        let staged = table.staged.values();
+        staged
+            .filter(|s| s.dirty() && !is_ignored(&s.file.name))
+            .map(|s| match &s.file.target {
+                StagedTarget::New { parent, .. } => parent.clone(),
+                StagedTarget::Existing { id, .. } => id.clone(),
+            })
+            .collect()
     }
 
     /// Forgets the listings an index update made out of date, so they are
@@ -1052,15 +1065,14 @@ where
             _ => None,
         };
         // New files that reached Drive though its answer did not reach here:
-        // shown once, as what is staged.
+        // shown once, as what is staged. Those in the trash are not shown.
         let arrived: HashSet<String> = table
             .staged
             .values()
             .filter_map(|s| match &s.file.target {
                 StagedTarget::New { id, .. } => id.as_ref().map(ToString::to_string),
-                StagedTarget::Existing { .. } => None,
+                StagedTarget::Existing { id, .. } => s.file.trashed.then(|| id.to_string()),
             })
-            .chain(table.orphans.iter().map(ToString::to_string))
             .collect();
         children.retain(|(key, ..)| !arrived.contains(key));
         // New files not uploaded yet (or never: editors' temporary files).
@@ -1072,7 +1084,7 @@ where
                     StagedTarget::New { parent, .. } => Some(parent),
                     StagedTarget::Existing { .. } => None,
                 };
-                parent.is_some() && parent == folder_id.as_ref()
+                !s.file.trashed && parent.is_some() && parent == folder_id.as_ref()
             })
             .map(|s| (s.file.key.clone(), s.file.name.clone()))
             .collect();

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::*;
@@ -944,7 +945,7 @@ impl IndexWorld {
             staging,
             state,
         } = world(Duration::from_secs(60));
-        let drive = IndexedDrive::new(more(drive), InMemoryIndex::default(), account.id.clone());
+        let drive = IndexedDrive::new(more(drive), Arc::default(), account.id.clone()).unwrap();
         Self {
             account,
             tokens,
@@ -983,16 +984,22 @@ impl IndexWorld {
 
     /// Runs an index update as the mount's task does.
     async fn update(&self) -> Result<IndexUpdate, AppError> {
-        let update = UpdateIndex::new(
-            &self.tokens,
-            self.fake(),
-            self.index(),
-            self.drive.local_changes(),
-        )
-        .execute(&self.account)
-        .await?;
+        let update = UpdateIndex::new(&self.tokens, &self.drive)
+            .execute(&self.account)
+            .await?;
         self.state.index_changed(&update);
         Ok(update)
+    }
+
+    /// Makes the queued changes in Drive, as the mount's task does. Returns
+    /// the names of those Drive refused.
+    async fn send(&self) -> Result<Vec<String>, AppError> {
+        let changes = SendChanges::new(&self.tokens, &self.drive, &self.state);
+        let mut undone = Vec::new();
+        while let Some(result) = changes.next(&self.account).await {
+            undone.extend(result?.map(|u| u.name));
+        }
+        Ok(undone)
     }
 
     async fn names(&self, path: &[&str]) -> Vec<String> {
@@ -1347,7 +1354,7 @@ async fn names_kept_by_background_listings_are_recorded_too() {
 
     // Changes reach the index, and the expired listing is refreshed.
     w.fake().move_to("0a", "docs");
-    UpdateIndex::new(&w.tokens, w.fake(), w.index(), w.drive.local_changes())
+    UpdateIndex::new(&w.tokens, &w.drive)
         .execute(&w.account)
         .await
         .unwrap();
@@ -1687,21 +1694,36 @@ async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
     let file = w.fs().create(docs, "draft.txt").await.unwrap();
     w.fs().write(file.attr.id, 0, b"only copy").unwrap();
 
-    w.set_offline(true);
-    let moved = w.fs().rename(docs, "draft.txt", files, "draft.txt").await;
-    assert!(moved.is_err());
-    let draft = ["My Drive", "Docs", "draft.txt"];
-    assert_eq!(w.read(&draft).await, "only copy");
+    w.fs().hold(file.attr.id);
+    w.fs().release(file.attr.id).unwrap();
 
-    w.set_offline(false);
+    w.set_offline(true);
     w.fs()
         .rename(docs, "draft.txt", files, "draft.txt")
         .await
         .unwrap();
+    assert!(w.fs().lookup(docs, "draft.txt").await.unwrap().is_none());
+
+    w.set_offline(false);
+    w.fs().upload_pending(Uploads::All).await;
+    w.send().await.unwrap();
     let id = &w.fake().trashed()[0];
     assert_eq!(w.fake().content(id).as_deref(), Some("only copy"));
     assert_eq!(w.staging.count(), 0);
+
+    // And back.
+    w.fs()
+        .rename(files, "draft.txt", docs, "draft.txt")
+        .await
+        .unwrap();
+    w.send().await.unwrap();
+    assert_eq!(
+        w.read(&["My Drive", "Docs", "draft.txt"]).await,
+        "only copy"
+    );
+    assert!(w.fake().find("docs", "draft.txt").is_some());
 }
 
+mod queue;
 mod races;
 mod safety;

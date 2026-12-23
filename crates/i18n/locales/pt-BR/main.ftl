@@ -31,12 +31,12 @@ status-checked-ago = { $minutes ->
 status-starting = Iniciando…
 status-offline = Sem conexão
 status-offline-waiting = { $count ->
-    [one] Sem conexão · 1 arquivo será enviado ao reconectar
-   *[other] Sem conexão · { $count } arquivos serão enviados ao reconectar
+    [one] Sem conexão · 1 alteração será enviada ao reconectar
+   *[other] Sem conexão · { $count } alterações serão enviadas ao reconectar
 }
 status-uploading = { $count ->
-    [one] Enviando 1 arquivo…
-   *[other] Enviando { $count } arquivos…
+    [one] Enviando 1 alteração…
+   *[other] Enviando { $count } alterações…
 }
 status-problem = Problema em { $email }: { $message }
 
@@ -54,6 +54,7 @@ notify-conflict-title = { $count ->
 notify-problem-title = Não foi possível sincronizar { $email }
 notify-mount-failed-title = Não foi possível abrir a pasta do Google Drive de { $email }
 notify-upload-failed-title = Ainda não foi possível enviar “{ $name }”
+notify-change-undone-title = O Google Drive não aceitou uma alteração em “{ $name }”; ela foi desfeita
 notify-background-title = O AstraDrive continua sincronizando
 notify-background-body = Abra-o de novo pelos seus aplicativos para vê-lo. Para parar de sincronizar, escolha Sair no menu dele.
 
@@ -227,7 +228,7 @@ error-invalid-sync-root = A pasta de sincronização precisa ser um caminho abso
 error-dbus = Não foi possível usar o barramento da sessão (D-Bus): { $details }
 error-mount = Não foi possível mostrar o Google Drive em { $path }: { $details }
 error-pending-uploads = { $count ->
-    [one] 1 arquivo salvo aqui ainda não está no Google Drive. Tente de novo depois que ele for enviado.
-   *[other] { $count } arquivos salvos aqui ainda não estão no Google Drive. Tente de novo depois que forem enviados.
+    [one] 1 alteração feita aqui ainda não está no Google Drive. Tente de novo depois que ela for enviada.
+   *[other] { $count } alterações feitas aqui ainda não estão no Google Drive. Tente de novo depois que forem enviadas.
 }
 error-mount-not-empty = A pasta { $path } não está vazia, então o Google Drive não pode ser mostrado nela. Mova o conteúdo dela para outro lugar.

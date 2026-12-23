@@ -25,7 +25,7 @@ const RETRY_WAITS: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 /// Ids asked for at once for new files.
-const NEW_IDS: &str = "50";
+const NEW_IDS: &str = "200";
 const ABOUT_FIELDS: &str = "user(displayName,emailAddress,permissionId),storageQuota(limit,usage)";
 const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,webViewLink,\
      capabilities(canDownload,canEdit,canTrash,canRemoveMyDriveParent)";
@@ -610,10 +610,11 @@ impl DriveService for GoogleDrive {
     async fn create_folder(
         &self,
         token: &AccessToken,
+        id: &DriveItemId,
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        let body = serde_json::json!({ "name": name, "mimeType": FOLDER_MIME, "parents": [parent.as_str()] });
+        let body = serde_json::json!({ "id": id.as_str(), "name": name, "mimeType": FOLDER_MIME, "parents": [parent.as_str()] });
         let query = [("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
         let file: File = self
             .send(token, Method::POST, endpoint(&["files"]), &query, &body)

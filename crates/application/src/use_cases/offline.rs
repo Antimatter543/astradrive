@@ -619,12 +619,18 @@ mod tests {
     /// Losing track of them would let the cache drop them while offline.
     #[tokio::test]
     async fn offline_items_are_known_without_internet_once_indexed() {
-        use crate::streaming::UpdateIndex;
-
         let w = world();
-        UpdateIndex::new(&w.tokens, &w.drive, &w.index, &Default::default())
-            .execute(&w.ana)
-            .await
+        let token = w.tokens.access_token(&w.ana).await.unwrap();
+        let drives = w.drive.drives(&token).await.unwrap();
+        let items = w.drive.items_in(&token, &drives[0]).await.unwrap();
+        w.index
+            .rebuild(
+                &w.ana.id,
+                &drives,
+                &items,
+                "1",
+                std::time::SystemTime::now(),
+            )
             .unwrap();
         // The whole Drive, too.
         w.offline()

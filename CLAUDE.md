@@ -32,7 +32,9 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name. Drive's downloads do not say which version they are: whole files are compared with their MD5, and parts of larger ones ask for the version now and then. What was copied to be edited is always compared.
 
-**The index** (`streaming/index.rs`) is updated from Drive's change feed, whose answers may be older than what this computer did meanwhile. `LocalChanges` keeps those from being undone.
+**The index** (`streaming/index.rs`) is updated from Drive's change feed, whose answers may be older than what this computer did meanwhile. `Pending::confirmed` keeps those from being undone.
+
+**The change queue** (`streaming/queue.rs`). Creating folders, renaming, moving, trashing and restoring are saved to SQLite with the index change they make, show at once, and are sent by `SendChanges`. The index always holds *what Drive has, with the queued changes made to it*: whatever Drive says goes through `Pending::project` first. Sending looks at Drive before changing it, so a repeat after a lost answer does nothing. Uploads wait for a folder not created yet; trashing a folder waits for the uploads in it. Before the index is built, changes go straight to Drive (`DriveService::queues_changes`). `streaming/tests/queue.rs` has two random mixes: after touching any of this, run them over others too: `SEEDS=401..9000 cargo test -p astradrive-application mix`.
 
 **Writing** (`streaming/write.rs`, `streaming/upload.rs`). Every write goes to staging first; closing the file marks it complete, and only complete files upload by themselves. New files wait for `new_file_quiet`, because programs save through temporary files renamed over the original. `next_step` looks at Drive before each upload. Things about Drive that are easy to get wrong:
 - Uploading into a trashed folder *succeeds*, and the file is unreachable. `usable_folder` checks the whole path first.
@@ -40,7 +42,7 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 - Resumable uploads continue from the `Range` Drive reports, in multiples of 256 KiB.
 - Drive cannot replace a file only if it is unchanged. `StagedReader` looks once more before the last piece leaves when sending took longer than `recheck_after`.
 - Anything can happen to a file while it uploads (rename, delete, save over, another write). `try_upload` compares before and after, and `finish_upload` records nothing if it no longer matches. Tests for all of it: `streaming/tests/races.rs`.
-- A file deleted here before Drive's answer came may exist in Drive all the same: `Table::orphans` hides and trashes it.
+- A file deleted here before Drive's answer came may exist in Drive all the same: `trash_if_there` queues trashing it.
 
 **Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time.
 

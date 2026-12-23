@@ -9,8 +9,8 @@ use crate::{AppError, TokenProvider};
 pub type CountWaiting = fn(&Account) -> Result<usize, PortError>;
 
 /// Unlinks an account from AstraDrive: forgets its credentials, offline
-/// items and Drive index. What was not uploaded yet stays on disk, and is
-/// uploaded if the account is added again.
+/// items and Drive index. What is not in Drive yet stays on disk, and gets
+/// there if the account is added again.
 pub struct RemoveAccount<'a, A, C, R, S, I> {
     tokens: &'a TokenProvider<A, C>,
     accounts: &'a R,
@@ -43,8 +43,8 @@ where
         }
     }
 
-    /// Also asks Google to withdraw the app's access. Refused while files
-    /// written here wait to be uploaded (`waiting` counts them), unless `force`.
+    /// Also asks Google to withdraw the app's access. Refused while
+    /// something changed here is not in Drive yet (`waiting` counts files), unless `force`.
     pub async fn execute(&self, email: &Email, force: bool) -> Result<RemovedAccount, AppError> {
         let account = self
             .accounts
@@ -52,7 +52,9 @@ where
             .map_err(AppError::Storage)?
             .ok_or_else(|| AppError::AccountNotFound(email.clone()))?;
         if !force {
-            let waiting = (self.waiting)(&account).map_err(AppError::Storage)?;
+            let files = (self.waiting)(&account).map_err(AppError::Storage)?;
+            let changes = self.index.queued(&account.id).map_err(AppError::Storage)?;
+            let waiting = files + changes.len();
             if waiting > 0 {
                 return Err(AppError::PendingUploads(waiting));
             }

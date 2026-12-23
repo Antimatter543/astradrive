@@ -2,21 +2,27 @@
 //! computer (`ports::DriveIndex`), so streamed folders open without asking
 //! Drive, also offline and right after a restart.
 
-use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use astradrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
+use astradrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId, ItemKind};
 
 use crate::ports::{
     AccessToken, Authenticator, ChangedItems, CredentialStore, DriveAccountInfo, DriveIndex,
-    DriveService, FileReader, ItemChange, PortError, UploadTarget,
+    DriveService, FileReader, ItemChange, LocalChange, PortError, QueuedChange, UploadTarget,
 };
+
+use super::queue::Pending;
+use super::version_of;
 use crate::{AppError, TokenProvider};
 
 /// The whole Drive is listed again this often, a safety net for anything
 /// the change feed missed.
 pub const REBUILD_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Ids asked for when fewer than this are left.
+const SPARE_IDS: usize = 400;
 
 /// What an index update changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,24 +35,11 @@ pub struct IndexUpdate {
     pub drives_changed: bool,
 }
 
-/// What this computer changed in Drive since the last index update began.
-/// An answer Drive was giving meanwhile may be older than that.
-#[derive(Default)]
-pub struct LocalChanges(Mutex<HashMap<DriveItemId, ItemChange>>);
-
-impl LocalChanges {
-    fn lock(&self) -> MutexGuard<'_, HashMap<DriveItemId, ItemChange>> {
-        self.0.lock().expect("local changes poisoned")
-    }
-}
-
 /// Brings an account's index up to date: lists the whole Drive the first
 /// time (and every `REBUILD_INTERVAL`), then reads only the change feed.
 pub struct UpdateIndex<'a, A, C, D, I> {
     tokens: &'a TokenProvider<A, C>,
-    drive: &'a D,
-    index: &'a I,
-    local: &'a LocalChanges,
+    drive: &'a IndexedDrive<D, I>,
 }
 
 impl<'a, A, C, D, I> UpdateIndex<'a, A, C, D, I>
@@ -56,19 +49,8 @@ where
     D: DriveService,
     I: DriveIndex,
 {
-    /// `local`: of the [`IndexedDrive`] that changes this account's Drive.
-    pub fn new(
-        tokens: &'a TokenProvider<A, C>,
-        drive: &'a D,
-        index: &'a I,
-        local: &'a LocalChanges,
-    ) -> Self {
-        Self {
-            tokens,
-            drive,
-            index,
-            local,
-        }
+    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a IndexedDrive<D, I>) -> Self {
+        Self { tokens, drive }
     }
 
     pub async fn execute(&self, account: &Account) -> Result<IndexUpdate, AppError> {
@@ -80,9 +62,11 @@ where
     }
 
     async fn update(&self, account: &Account) -> Result<IndexUpdate, AppError> {
-        self.local.lock().clear();
-        let status = self.index.status(&account.id).map_err(AppError::Storage)?;
+        let (drive, index, _) = self.drive.inner();
+        self.drive.pending().confirmed.clear();
+        let status = index.status(&account.id).map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
+        self.keep_spare_ids(&token, account).await?;
         // A build time in the future (clock changed) also rebuilds.
         let current = status.filter(|s| s.built.elapsed().is_ok_and(|age| age < REBUILD_INTERVAL));
         let Some(status) = current else {
@@ -92,29 +76,31 @@ where
                 ..IndexUpdate::default()
             });
         };
-        let changed = self
-            .drive
+        let changed = drive
             .changed_items(&token, &status.cursor)
             .await
             .map_err(AppError::Drive)?;
         if changed.drives_changed {
-            let drives = self.drive.drives(&token).await.map_err(AppError::Drive)?;
-            self.index
+            let drives = drive.drives(&token).await.map_err(AppError::Drive)?;
+            index
                 .set_drives(&account.id, &drives)
                 .map_err(AppError::Storage)?;
         }
         // Held until applied, so no change made here gets in between.
-        let local = self.local.lock();
-        let mut changes = changed.changes;
-        let all = changes.len();
-        changes.retain(|change| !local.contains_key(id_of(change)));
+        let pending = self.drive.pending();
+        let all = changed.changes.len();
+        let changes: Vec<ItemChange> = changed
+            .changes
+            .into_iter()
+            .filter(|change| !pending.confirmed.contains_key(change.id()))
+            .map(|change| pending.project(change))
+            .collect();
         // Those passed over are read again next time.
         let cursor = (changes.len() == all).then_some(changed.cursor.as_str());
-        let folders = self
-            .index
+        let folders = index
             .apply(&account.id, &changes, cursor)
             .map_err(AppError::Storage)?;
-        drop(local);
+        drop(pending);
         Ok(IndexUpdate {
             rebuilt: false,
             folders,
@@ -122,86 +108,162 @@ where
         })
     }
 
+    /// For folders created without internet.
+    async fn keep_spare_ids(&self, token: &AccessToken, account: &Account) -> Result<(), AppError> {
+        let (drive, index, _) = self.drive.inner();
+        if index.spare_ids(&account.id).map_err(AppError::Storage)? < SPARE_IDS {
+            let ids = drive.new_ids(token).await.map_err(AppError::Drive)?;
+            index
+                .add_spare_ids(&account.id, &ids)
+                .map_err(AppError::Storage)?;
+        }
+        Ok(())
+    }
+
     async fn rebuild(&self, token: &AccessToken, account: &Account) -> Result<(), AppError> {
+        let (drive, index, _) = self.drive.inner();
         // The feed position is taken first, so what changes while listing
         // is read from the feed afterwards.
-        let cursor = self
-            .drive
-            .changes_cursor(token)
-            .await
-            .map_err(AppError::Drive)?;
-        let drives = self.drive.drives(token).await.map_err(AppError::Drive)?;
-        let mut items = Vec::new();
-        for drive in &drives {
-            items.extend(
-                self.drive
-                    .items_in(token, drive)
-                    .await
-                    .map_err(AppError::Drive)?,
-            );
+        let cursor = drive.changes_cursor(token).await.map_err(AppError::Drive)?;
+        let drives = drive.drives(token).await.map_err(AppError::Drive)?;
+        let mut items: HashMap<DriveItemId, DriveItem> = HashMap::new();
+        for root in &drives {
+            let inside = drive.items_in(token, root).await;
+            let inside = inside.map_err(AppError::Drive)?.into_iter();
+            items.extend(inside.map(|item| (item.id.clone(), item)));
         }
-        let local = self.local.lock();
-        items.retain(|item| !local.contains_key(&item.id));
-        items.extend(local.values().filter_map(|change| match change {
-            ItemChange::Changed(item) => Some(item.clone()),
-            ItemChange::Removed(_) => None,
-        }));
-        self.index
+        let pending = self.drive.pending();
+        for (id, confirmed) in &pending.confirmed {
+            match confirmed {
+                ItemChange::Changed(item) => items.insert(id.clone(), item.clone()),
+                ItemChange::Removed(_) => items.remove(id),
+            };
+        }
+        let queued: HashSet<&DriveItemId> = pending.queue.iter().map(|q| &q.id).collect();
+        for id in queued {
+            let in_drive = items
+                .remove(id)
+                .map_or_else(|| ItemChange::Removed(id.clone()), ItemChange::Changed);
+            if let ItemChange::Changed(item) = pending.project(in_drive) {
+                items.insert(id.clone(), item);
+            }
+        }
+        let items: Vec<DriveItem> = items.into_values().collect();
+        index
             .rebuild(&account.id, &drives, &items, &cursor, SystemTime::now())
             .map_err(AppError::Storage)
     }
 }
 
-fn id_of(change: &ItemChange) -> &DriveItemId {
-    match change {
-        ItemChange::Changed(item) => &item.id,
-        ItemChange::Removed(id) => id,
-    }
-}
-
 /// Drive for a streamed account: listings come from the index once it is
-/// built, and what this computer changes in Drive is recorded there at once,
-/// so the index never lags behind local writes. The rest goes to Drive.
+/// built. So do folders, names and what is trashed: changing them is recorded
+/// there and queued (see `queue.rs`). The rest goes to Drive.
 pub struct IndexedDrive<D, I> {
     drive: D,
-    index: I,
+    index: Arc<I>,
     account: AccountId,
-    local: LocalChanges,
+    pending: Mutex<Pending>,
 }
 
 impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
-    pub fn new(drive: D, index: I, account: AccountId) -> Self {
-        Self {
+    /// Fails if what was queued before cannot be read.
+    pub fn new(drive: D, index: Arc<I>, account: AccountId) -> Result<Self, PortError> {
+        let queued = index.queued(&account)?;
+        Ok(Self {
             drive,
             index,
             account,
-            local: LocalChanges::default(),
-        }
+            pending: Mutex::new(Pending::new(queued)),
+        })
     }
 
-    pub fn local_changes(&self) -> &LocalChanges {
-        &self.local
-    }
-
+    /// As after a restart.
     #[cfg(test)]
-    pub(crate) fn inner(&self) -> (&D, &I) {
-        (&self.drive, &self.index)
+    pub(super) fn restarted(self) -> Self {
+        Self::new(self.drive, self.index, self.account).unwrap()
+    }
+
+    pub(super) fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().expect("pending changes poisoned")
+    }
+
+    pub(super) fn inner(&self) -> (&D, &I, &AccountId) {
+        (&self.drive, &self.index, &self.account)
     }
 
     fn ready(&self) -> bool {
         matches!(self.index.status(&self.account), Ok(Some(_)))
     }
 
-    /// Ahead of the change feed. If recording fails, the feed brings the
-    /// change a little later.
-    fn record(&self, change: ItemChange) {
-        let mut local = self.local.lock();
-        if self.ready() {
-            let _ = self
-                .index
-                .apply(&self.account, std::slice::from_ref(&change), None);
+    /// Changes an item here, and later in Drive. Returns how it is now;
+    /// `None` if it is to be changed in Drive right away, with `token`.
+    fn change(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+        change: impl FnOnce(Option<&DriveItem>) -> Option<LocalChange>,
+    ) -> Result<Option<ItemChange>, PortError> {
+        if !token.secret().is_empty() || !self.ready() {
+            return Ok(None);
         }
-        local.insert(id_of(&change).clone(), change);
+        self.queue(id, change)
+    }
+
+    /// `None` if `change` is, or else how the item is now.
+    fn queue(
+        &self,
+        id: &DriveItemId,
+        change: impl FnOnce(Option<&DriveItem>) -> Option<LocalChange>,
+    ) -> Result<Option<ItemChange>, PortError> {
+        let mut pending = self.pending();
+        let before = self.index.item(&self.account, id)?;
+        let Some(change) = change(before.as_ref()) else {
+            return Ok(None);
+        };
+        if let (LocalChange::Trash { .. }, Some(item)) = (&change, &before) {
+            pending.trashed.insert(id.clone(), item.clone());
+        }
+        let before = before.map_or_else(|| ItemChange::Removed(id.clone()), ItemChange::Changed);
+        let now = pending.with(&change, before);
+        let folder = match (&now, pending.trashed.get(id)) {
+            (ItemChange::Changed(item), _) | (_, Some(item)) => item.kind == ItemKind::Folder,
+            _ => false,
+        };
+        let mut queued = QueuedChange {
+            seq: 0,
+            id: id.clone(),
+            folder,
+            change,
+        };
+        queued.seq = self.index.queue(&self.account, &queued, &now)?;
+        pending.queue.push(queued);
+        Ok(Some(now))
+    }
+
+    /// Records how an item is in Drive now, after a change from here; `seq`
+    /// is of the queued change that did it, if any. Should this fail, the
+    /// change feed corrects the index with its next update.
+    pub(super) fn confirm(
+        &self,
+        pending: &mut Pending,
+        now: ItemChange,
+        seq: Option<i64>,
+    ) -> Vec<DriveItemId> {
+        if let ItemChange::Changed(item) = &now {
+            pending.ours.insert((item.id.clone(), version_of(item)));
+        }
+        pending.confirmed.insert(now.id().clone(), now.clone());
+        let shown = pending.project(now);
+        let recorded = match seq {
+            Some(seq) => self.index.settle(&self.account, seq, &shown),
+            None if self.ready() => self.index.apply(&self.account, &[shown], None),
+            None => return Vec::new(),
+        };
+        recorded.unwrap_or_default()
+    }
+
+    fn record(&self, now: ItemChange) {
+        self.confirm(&mut self.pending(), now, None);
     }
 }
 
@@ -220,6 +282,32 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     fn known_children(&self, folder: &DriveItemId) -> Option<Vec<DriveItem>> {
         self.ready()
             .then(|| self.index.children(&self.account, folder).ok())?
+    }
+
+    fn known_item(&self, id: &DriveItemId) -> Option<DriveItem> {
+        self.ready()
+            .then(|| self.index.item(&self.account, id).ok())??
+    }
+
+    fn known_new_id(&self) -> Option<DriveItemId> {
+        self.index.take_spare_id(&self.account).ok()?
+    }
+
+    fn queues_changes(&self) -> bool {
+        self.ready()
+    }
+
+    fn trash_if_there(&self, id: &DriveItemId) -> Result<(), PortError> {
+        self.queue(id, |_| Some(LocalChange::Trash { version: None }))
+            .map(|_| ())
+    }
+
+    fn arrived(&self, item: &DriveItem) {
+        self.record(ItemChange::Changed(item.clone()));
+    }
+
+    fn awaits_creation(&self, folder: &DriveItemId) -> bool {
+        self.pending().creates(folder)
     }
 
     /// Unlike listings, recorded before the index is built too.
@@ -288,10 +376,19 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     async fn create_folder(
         &self,
         token: &AccessToken,
+        id: &DriveItemId,
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
-        let item = self.drive.create_folder(token, parent, name).await?;
+        let (to, called) = (parent.clone(), name.to_owned());
+        let create = LocalChange::CreateFolder {
+            parent: to,
+            name: called,
+        };
+        if let Some(ItemChange::Changed(item)) = self.change(token, id, |_| Some(create))? {
+            return Ok(item);
+        }
+        let item = self.drive.create_folder(token, id, parent, name).await?;
         self.record(ItemChange::Changed(item.clone()));
         Ok(item)
     }
@@ -324,14 +421,31 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         to: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, PortError> {
+        let changed = self.change(token, id, |item| {
+            Some(LocalChange::Move {
+                to: (from != to).then(|| to.clone()),
+                name: (item?.name != name).then(|| name.to_owned()),
+            })
+        })?;
+        if let Some(ItemChange::Changed(item)) = changed {
+            return Ok(item);
+        }
         let item = self.drive.move_item(token, id, from, to, name).await?;
         self.record(ItemChange::Changed(item.clone()));
         Ok(item)
     }
 
     async fn trash(&self, token: &AccessToken, id: &DriveItemId) -> Result<(), PortError> {
-        self.drive.trash(token, id).await?;
-        self.record(ItemChange::Removed(id.clone()));
+        let changed = self.change(token, id, |item| {
+            let version = (item?.kind != ItemKind::Folder).then(|| item.map(version_of));
+            Some(LocalChange::Trash {
+                version: version.flatten(),
+            })
+        })?;
+        if changed.is_none() {
+            self.drive.trash(token, id).await?;
+            self.record(ItemChange::Removed(id.clone()));
+        }
         Ok(())
     }
 
@@ -341,8 +455,15 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
         id: &DriveItemId,
         parent: &DriveItemId,
     ) -> Result<(), PortError> {
-        self.drive.remove_from_my_drive(token, id, parent).await?;
-        self.record(ItemChange::Removed(id.clone()));
+        let changed = self.change(token, id, |item| {
+            item.map(|_| LocalChange::RemoveFromMyDrive {
+                parent: parent.clone(),
+            })
+        })?;
+        if changed.is_none() {
+            self.drive.remove_from_my_drive(token, id, parent).await?;
+            self.record(ItemChange::Removed(id.clone()));
+        }
         Ok(())
     }
 
@@ -356,6 +477,13 @@ impl<D: DriveService, I: DriveIndex> DriveService for IndexedDrive<D, I> {
     /// What was inside a restored folder is still in the index: trashing
     /// removes only the trashed item from it.
     async fn restore(&self, token: &AccessToken, id: &DriveItemId) -> Result<DriveItem, PortError> {
+        let trashed = self.pending().trashed.contains_key(id);
+        if trashed
+            && let Some(ItemChange::Changed(item)) =
+                self.change(token, id, |_| Some(LocalChange::Restore))?
+        {
+            return Ok(item);
+        }
         let item = self.drive.restore(token, id).await?;
         self.record(ItemChange::Changed(item.clone()));
         Ok(item)

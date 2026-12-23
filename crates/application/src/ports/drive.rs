@@ -25,6 +25,15 @@ pub enum ItemChange {
     Removed(DriveItemId),
 }
 
+impl ItemChange {
+    pub fn id(&self) -> &DriveItemId {
+        match self {
+            Self::Changed(item) => &item.id,
+            Self::Removed(id) => id,
+        }
+    }
+}
+
 /// What changed since a change feed position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedItems {
@@ -78,6 +87,36 @@ pub trait DriveService: Sync {
         None
     }
 
+    /// An item, if known without asking Drive, as `known_children`.
+    fn known_item(&self, _id: &DriveItemId) -> Option<DriveItem> {
+        None
+    }
+
+    /// An id for a new item, if one was kept.
+    fn known_new_id(&self) -> Option<DriveItemId> {
+        None
+    }
+
+    /// Whether creating folders, moving, trashing and restoring can be done
+    /// here at once and later in Drive: they are when given an empty token.
+    fn queues_changes(&self) -> bool {
+        false
+    }
+
+    /// Trashes an item that may be in Drive, though no answer said so, once
+    /// that is known; also after a restart, where changes are queued.
+    fn trash_if_there(&self, _id: &DriveItemId) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// Tells that an earlier upload of `item` had worked after all.
+    fn arrived(&self, _item: &DriveItem) {}
+
+    /// Whether a folder was created here but not in Drive yet.
+    fn awaits_creation(&self, _folder: &DriveItemId) -> bool {
+        false
+    }
+
     /// Local names recorded for items in `folder`, where there is an index
     /// (see `DriveIndex::local_names`).
     fn local_names(&self, _folder: &DriveItemId) -> HashMap<DriveItemId, String> {
@@ -128,14 +167,16 @@ pub trait DriveService: Sync {
         drive: &Drive,
     ) -> impl Future<Output = Result<Vec<DriveItem>, PortError>> + Send;
 
+    /// `id` is from [`new_ids`](Self::new_ids).
     fn create_folder(
         &self,
         token: &AccessToken,
+        id: &DriveItemId,
         parent: &DriveItemId,
         name: &str,
     ) -> impl Future<Output = Result<DriveItem, PortError>> + Send;
 
-    /// Ids for files to be created. Drive never creates two files with the
+    /// Ids for files and folders to be created. Drive never creates two files with the
     /// same id, so a creation whose answer got lost can be told from one that
     /// never happened.
     fn new_ids(

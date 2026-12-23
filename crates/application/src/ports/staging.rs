@@ -35,6 +35,9 @@ pub struct StagedFile {
     /// Whether the programs writing it are done. If not, a crash left it cut
     /// off or half rewritten.
     pub complete: bool,
+    /// Moved to the trash here: once uploaded, so the trash has all of it, it
+    /// is trashed in Drive.
+    pub trashed: bool,
 }
 
 /// Local content of streamed files being written, kept until it is safely
