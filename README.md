@@ -24,6 +24,35 @@ It speaks English, Portuguese and Spanish.
 <img src="docs/images/conflict.webp" alt="Changed in Two Places: open this computer's version or Google Drive's, keep one of them, or keep both" width="49%">
 </p>
 
+## How it works
+
+```mermaid
+flowchart LR
+    apps["Your programs"]
+    folder["Google Drive folder,<br/>shown by AstraDrive"]
+
+    subgraph disk["On your disk"]
+        list["List of everything in your Drive"]
+        pieces["Downloaded files,<br/>in 1 MB pieces"]
+        edits["Saved edits,<br/>waiting to upload"]
+    end
+
+    google[("Google Drive")]
+
+    apps <--> folder
+    folder -->|"browse"| list
+    folder -->|"open a file"| pieces
+    folder -->|"save a file"| edits
+    google -->|"what changed"| list
+    google -->|"missing pieces"| pieces
+    edits -->|"upload"| google
+```
+
+- **Browsing** reads the list on your disk, so folders open at once, also without internet. AstraDrive asks Google what changed every 20 seconds. The first list takes a moment to download after you sign in.
+- **Opening** a file puts its pieces together as the program reads them. Skipping to the middle of a long video downloads only the part you watch.
+- **Available offline** means all pieces of a file are downloaded and never cleared out. Other files make room for newer ones past the cache limit (5 GB unless you change it).
+- **The pieces are plain parts of the file**, neither encrypted nor converted: joined in order, they are the original again.
+
 ## How it treats your files
 
 - Nothing is ever deleted for good: deleting a file moves it to Google Drive's trash, where it stays for 30 days.
@@ -77,6 +106,15 @@ scripts/package.sh                                    # or this: makes the .deb,
 - The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
 
 ## Questions
+
+**Is there a Mirror mode?** No, and you hardly need one: turn on *Available Offline* → *Keep All of My Drive Offline*. As with a mirror, everything is on your disk, works without internet and syncs both ways. The difference is how it is stored: a mirror is a folder of ordinary files, while AstraDrive keeps its own copy and shows it as a folder while it runs.
+
+| | AstraDrive running | AstraDrive quit |
+|---|---|---|
+| **Online** | Every file opens | The folder is empty; your files are on drive.google.com |
+| **No internet** | Every file is listed; those kept offline open and can be edited | The folder is empty until it runs again |
+
+Empty does not mean deleted: the files come back when AstraDrive starts, and edits not uploaded yet are kept. Closing the window does not quit it, and it starts when you log in. What only a mirror gives you is files that open without the app. If you want that as a safety net, make a backup instead: a mirror also copies your accidental deletions.
 
 **How is it different from `rclone mount`?** rclone is a command-line tool for dozens of cloud services, and the better choice for servers and scripts. AstraDrive only does Google Drive, but has an app, lets you pick files to keep offline, and uploads what you edited offline when you reconnect.
 
