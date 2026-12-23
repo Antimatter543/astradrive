@@ -51,13 +51,19 @@ impl Ctx {
 
     pub fn toast(&self, message: &str) {
         if let Some(toasts) = self.toasts.upgrade() {
-            toasts.add_toast(adw::Toast::new(message));
+            toasts.add_toast(plain_toast(message));
         }
     }
 
     pub fn window(&self) -> Option<gtk::Window> {
         self.nav.upgrade()?.root().and_downcast()
     }
+}
+
+/// A toast for text that may have a `&` or `<` in it, as file names do.
+pub fn plain_toast(message: &str) -> adw::Toast {
+    let toast = adw::Toast::builder().title(message);
+    toast.use_markup(false).build()
 }
 
 /// Runtime for network and keyring work, kept off the GTK main thread.

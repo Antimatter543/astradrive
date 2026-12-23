@@ -5,7 +5,7 @@ use astradrive_application::use_cases::{set_cache_limit, set_notifications, set_
 use gtk::glib;
 
 use crate::autostart;
-use crate::ctx::{Ctx, spawn, wake_host};
+use crate::ctx::{Ctx, plain_toast, spawn, wake_host};
 
 /// Limits offered for the cache.
 const CACHE_LIMITS: [u64; 6] = [1 << 30, 2 << 30, 5 << 30, 10 << 30, 20 << 30, 50 << 30];
@@ -106,6 +106,7 @@ pub fn present(ctx: &Rc<Ctx>) {
             let Some(path) = folder.path() else { return };
             match set_sync_root(&ctx.services.local.settings, path.clone()) {
                 Ok(()) => {
+                    spawn(wake_host(), |()| {});
                     if let Some(row) = row.upgrade() {
                         row.set_subtitle(&path.display().to_string());
                     }
@@ -273,7 +274,7 @@ fn clear_cache(
         move |result| {
             let message = result.unwrap_or_else(|message| message);
             match dialog.upgrade() {
-                Some(dialog) => dialog.add_toast(adw::Toast::new(&message)),
+                Some(dialog) => dialog.add_toast(plain_toast(&message)),
                 None => ctx.toast(&message),
             }
             if let Some(usage) = usage.upgrade() {

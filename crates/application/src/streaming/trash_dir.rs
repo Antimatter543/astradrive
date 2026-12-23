@@ -14,9 +14,7 @@ use std::time::SystemTime;
 use astradrive_domain::local_name::drive_name;
 use astradrive_domain::{DriveItem, DriveItemId};
 
-use super::{
-    Content, Entry, LocalDir, Node, NodeId, ROOT, StreamError, StreamingDrive, is_ignored,
-};
+use super::{Content, Entry, LocalDir, Node, NodeId, ROOT, StreamError, StreamingDrive};
 use crate::AppError;
 use crate::ports::{Authenticator, CredentialStore, DriveService, LocalChange, StagedTarget};
 
@@ -191,7 +189,7 @@ where
                     .is_some_and(super::Staging::dirty);
                 match file.target {
                     // An editor's temporary file, never uploaded.
-                    _ if is_ignored(&file.name) => {
+                    _ if file.stays_here() => {
                         self.drop_staged(&key)?;
                         self.state.table().invalidate(dir);
                         return Ok(());

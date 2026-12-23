@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use astradrive_domain::local_name::{conflict_copy_name, is_ignored};
+use astradrive_domain::local_name::conflict_copy_name;
 use astradrive_domain::{DriveItem, DriveItemId, DriveKind, ItemKind};
 use md5::{Digest, Md5};
 
@@ -167,7 +167,7 @@ where
             table
                 .staged
                 .values()
-                .filter(|s| s.dirty() && !is_ignored(&s.file.name))
+                .filter(|s| s.dirty() && !s.file.stays_here())
                 .filter(|s| !not_there_yet.contains(s.place()))
                 .filter(|s| match which {
                     Uploads::All => true,
@@ -282,7 +282,7 @@ where
         let Some((mut file, generation, _claim)) = self.claim_upload(key) else {
             return nothing;
         };
-        if is_ignored(&file.name) {
+        if file.stays_here() {
             return nothing;
         }
         let token = self.tokens.access_token(self.account).await?;
@@ -328,7 +328,7 @@ where
             // Takes a while for a large file: before looking at what happened
             // to the staged file while it uploaded.
             if intact {
-                self.cache_staged(key, &item, len);
+                self.cache_staged(key, &item, len).await;
             }
             let now = self.staged_file(key);
             match (&sent.target, now.as_ref().map(|now| &now.target)) {
@@ -445,12 +445,12 @@ where
             }
             let changed = match file.target.clone() {
                 StagedTarget::Existing { id, base_version } => {
-                    let found = self.drive.look(token, &id).await;
+                    let found = self.look_around(token, &id).await;
                     let (name, parent, conflict) = match found {
                         Ok((current, Trashed::No)) => {
                             let version = version_of(&current);
                             let ours = file.sent.as_ref() == Some(&version);
-                            if ours && self.staged_md5(key)? == version {
+                            if ours && self.staged_md5(key).await? == version {
                                 self.drive.record(ItemChange::Changed(current.clone()));
                                 return Ok(Next::AlreadyThere(file, current));
                             }
@@ -460,7 +460,7 @@ where
                             {
                                 if ours {
                                     self.drive.record(ItemChange::Changed(current));
-                                    self.record(key, true, |f| {
+                                    self.settle(key, &file, |f| {
                                         f.sent = None;
                                         f.target = StagedTarget::Existing {
                                             id,
@@ -486,12 +486,14 @@ where
                         None => self.my_drive(token).await?,
                     };
                     let folder = parent.clone();
-                    let changed = self.record(key, true, |f| {
+                    let mut settled = false;
+                    let changed = self.settle(key, &file, |f| {
                         f.name.clone_from(&name);
                         f.target = StagedTarget::New { parent, id: None };
                         f.sent = None;
+                        settled = true;
                     })?;
-                    if let Some(staging) = self.state.table().staged.get_mut(key) {
+                    if settled && let Some(staging) = self.state.table().staged.get_mut(key) {
                         // A file of its own now: it replaces nothing.
                         staging.interrupted = false;
                         if conflict {
@@ -511,7 +513,7 @@ where
                 } if file.sent.is_some() => {
                     // Sent before, without an answer: did it arrive?
                     let sent = file.sent.clone().unwrap_or_default();
-                    match self.drive.look(token, &id).await {
+                    match self.look_around(token, &id).await {
                         Ok((item, Trashed::No)) => {
                             let from = item.parents.first().unwrap_or(&parent);
                             if item.name != file.name || *from != parent {
@@ -527,18 +529,18 @@ where
                             } else {
                                 self.drive.record(ItemChange::Changed(item));
                             }
-                            self.record(key, true, |f| {
+                            self.settle(key, &file, |f| {
                                 f.target = StagedTarget::Existing {
                                     id,
                                     base_version: sent,
                                 };
                             })?
                         }
-                        Ok(_) => self.record(key, true, |f| {
+                        Ok(_) => self.settle(key, &file, |f| {
                             f.target = StagedTarget::New { parent, id: None };
                             f.sent = None;
                         })?,
-                        Err(e) if e.is_not_found() => self.record(key, true, |f| f.sent = None)?,
+                        Err(e) if e.is_not_found() => self.settle(key, &file, |f| f.sent = None)?,
                         Err(e) => return Err(AppError::Drive(e)),
                     }
                 }
@@ -577,6 +579,52 @@ where
                 None => return Ok(Next::Gone),
             }
         }
+    }
+
+    /// How an item is in Drive, which takes several seconds to tell that what
+    /// is in a folder just trashed is trashed with it: so its folder is asked
+    /// about too, as before anything new goes there.
+    async fn look_around(
+        &self,
+        token: &AccessToken,
+        id: &DriveItemId,
+    ) -> Result<(DriveItem, Trashed), PortError> {
+        let (item, trashed) = self.drive.look(token, id).await?;
+        let Some(folder) = item.parents.first().filter(|_| trashed == Trashed::No) else {
+            return Ok((item, trashed));
+        };
+        let known = self.state.table().usable_folders.get(folder).copied();
+        if known.is_some_and(|at| at.elapsed() < FOLDER_TTL) {
+            return Ok((item, trashed));
+        }
+        match self.drive.look(token, folder).await {
+            Ok((around, Trashed::No)) if around.capabilities.edit => {
+                let mut table = self.state.table();
+                table.usable_folders.insert(folder.clone(), Instant::now());
+            }
+            Ok((_, Trashed::No)) => {}
+            Ok(_) => return Ok((item, Trashed::WithFolder)),
+            // Shared without its folder.
+            Err(e) if e.is_not_found() => {}
+            Err(e) => return Err(e),
+        }
+        Ok((item, trashed))
+    }
+
+    /// Records a change of plan for a staged file, unless it goes elsewhere
+    /// (moved, renamed, saved over another) than when it was `seen`: then
+    /// what to do is still to be found out.
+    fn settle(
+        &self,
+        key: &str,
+        seen: &StagedFile,
+        change: impl FnOnce(&mut StagedFile),
+    ) -> Result<Option<StagedFile>, AppError> {
+        self.record(key, true, |now| {
+            if (&now.name, &now.target) == (&seen.name, &seen.target) {
+                change(now);
+            }
+        })
     }
 
     /// `folder` if new files can go there: it, or else the nearest folder
@@ -735,7 +783,7 @@ where
         Ok(Some((item, len, md5)))
     }
 
-    fn staged_md5(&self, key: &str) -> Result<String, AppError> {
+    async fn staged_md5(&self, key: &str) -> Result<String, AppError> {
         let mut hash = Md5::new();
         let mut offset = 0;
         loop {
@@ -748,6 +796,8 @@ where
             }
             hash.update(&data);
             offset += data.len() as u64;
+            // A large file takes seconds: others get their turn.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -908,7 +958,7 @@ where
 
     /// Puts uploaded content in the block cache, so reading it back does not
     /// download it again. Best effort.
-    fn cache_staged(&self, key: &str, item: &DriveItem, len: u64) {
+    async fn cache_staged(&self, key: &str, item: &DriveItem, len: u64) {
         let block_size = self.state.config.block_size;
         let version = version_of(item);
         let mut hash = Md5::new();
@@ -930,6 +980,7 @@ where
             if !cached {
                 break;
             }
+            tokio::task::yield_now().await;
         }
         // Written to or deleted meanwhile: this is not what was uploaded.
         let has_md5 = matches!(&item.kind, ItemKind::File { md5: Some(_), .. });

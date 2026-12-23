@@ -412,29 +412,33 @@ async fn content_that_arrives_damaged_is_kept_and_sent_again() {
 
 #[tokio::test]
 async fn nothing_goes_into_a_folder_trashed_elsewhere() {
-    let w = world(Duration::from_secs(60));
-    let docs = w.docs().await;
-    w.new_file(docs, "new.txt", "new").await;
-    w.edit("a.txt", "edited").await;
-    w.drive.remove("docs");
-    w.forget_folders();
+    // Drive takes seconds to tell that what is in it is trashed.
+    for just_trashed in [false, true] {
+        let w = world(Duration::from_secs(60));
+        let docs = w.docs().await;
+        w.new_file(docs, "new.txt", "new").await;
+        w.edit("a.txt", "edited").await;
+        w.drive.remove("docs");
+        w.fake().just_trashed.store(just_trashed, Ordering::Relaxed);
+        w.forget_folders();
 
-    let results = w.fs().upload_pending(Uploads::All).await;
+        let results = w.fs().upload_pending(Uploads::All).await;
 
-    uploads_ok(&results);
-    assert!(
-        results
-            .iter()
-            .all(|(_, r)| r.as_ref().unwrap().moved_to.as_deref() == Some("My Drive")),
-        "{results:?}"
-    );
-    assert_eq!(
-        w.named(""),
-        [
-            ("root".into(), "a.txt".into(), "edited".into()),
-            ("root".into(), "new.txt".into(), "new".into())
-        ]
-    );
+        uploads_ok(&results);
+        assert!(
+            results
+                .iter()
+                .all(|(_, r)| r.as_ref().unwrap().moved_to.as_deref() == Some("My Drive")),
+            "{results:?}"
+        );
+        assert_eq!(
+            w.named(""),
+            [
+                ("root".into(), "a.txt".into(), "edited".into()),
+                ("root".into(), "new.txt".into(), "new".into())
+            ]
+        );
+    }
 }
 
 #[tokio::test]

@@ -38,7 +38,9 @@ where
             .account_info(&access)
             .await
             .map_err(AppError::Drive)?;
-        if info.account != *account {
+        // Not one removed meanwhile.
+        let known = self.accounts.list().map_err(AppError::Storage)?;
+        if info.account != *account && known.contains(account) {
             self.accounts
                 .save(&info.account)
                 .map_err(AppError::Storage)?;

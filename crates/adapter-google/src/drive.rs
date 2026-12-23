@@ -14,10 +14,14 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use url::Url;
 
+use crate::ANSWER_TIMEOUT;
+
 const API: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 /// Resumable uploads send content in pieces; Drive wants multiples of 256 KiB.
 const UPLOAD_CHUNK: usize = 32 * 256 * 1024;
+/// Enough to send one of them over the slowest connections.
+const PIECE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Waits before trying a piece again when the connection breaks off.
 const RETRY_WAITS: [Duration; 4] = [
     Duration::from_millis(500),
@@ -46,11 +50,15 @@ enum Piece {
 #[derive(Clone)]
 pub struct GoogleDrive {
     http: oauth2::reqwest::Client,
+    /// For content: what takes long to send must not count as no answer.
+    uploads: oauth2::reqwest::Client,
 }
 
 impl GoogleDrive {
     pub fn new(http: oauth2::reqwest::Client) -> Self {
-        Self { http }
+        let uploads = crate::client_builder().build();
+        let uploads = uploads.expect("TLS backend is available");
+        Self { http, uploads }
     }
 
     async fn get<T: DeserializeOwned>(
@@ -170,8 +178,9 @@ impl GoogleDrive {
         piece: &[u8],
     ) -> Result<Piece, PortError> {
         let response = self
-            .http
+            .uploads
             .put(session)
+            .timeout(ANSWER_TIMEOUT + PIECE_TIMEOUT)
             .header(header::CONTENT_RANGE, range)
             // Not implied for an empty body, and Drive requires it.
             .header(header::CONTENT_LENGTH, piece.len())

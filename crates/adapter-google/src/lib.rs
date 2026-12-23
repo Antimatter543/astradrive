@@ -15,6 +15,9 @@ pub use drive::GoogleDrive;
 /// drop packets silently, and requests would hang for many minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the (next part of the) answer of a server that is
+/// there.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Google compresses its answers only for clients that have "gzip" in here.
 const USER_AGENT: &str = concat!("AstraDrive/", env!("CARGO_PKG_VERSION"), " (gzip)");
@@ -22,6 +25,13 @@ const USER_AGENT: &str = concat!("AstraDrive/", env!("CARGO_PKG_VERSION"), " (gz
 /// HTTP client shared by the adapters. Redirects are disabled, as required
 /// by OAuth token requests.
 pub fn http_client() -> oauth2::reqwest::Client {
+    client_builder()
+        .read_timeout(ANSWER_TIMEOUT)
+        .build()
+        .expect("TLS backend is available")
+}
+
+fn client_builder() -> oauth2::reqwest::ClientBuilder {
     oauth2::reqwest::Client::builder()
         .redirect(oauth2::reqwest::redirect::Policy::none())
         .user_agent(USER_AGENT)
@@ -31,6 +41,4 @@ pub fn http_client() -> oauth2::reqwest::Client {
         .tcp_keepalive(SILENCE_TIMEOUT / 3)
         .tcp_keepalive_interval(SILENCE_TIMEOUT / 3)
         .tcp_keepalive_retries(3)
-        .build()
-        .expect("TLS backend is available")
 }

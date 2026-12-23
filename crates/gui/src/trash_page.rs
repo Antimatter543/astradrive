@@ -5,6 +5,7 @@ use adw::prelude::*;
 use astradrive_application::AppError;
 use astradrive_application::use_cases::TrashEntry;
 use astradrive_domain::{Account, ItemKind};
+use gtk::glib;
 
 use crate::ctx::{Ctx, keep_alive, navigation_page, spawn};
 
@@ -88,7 +89,8 @@ impl TrashPage {
     fn show_status(&self, icon: &str, title: &str, description: &str) {
         self.status.set_icon_name(Some(icon));
         self.status.set_title(title);
-        self.status.set_description(Some(description));
+        let description = glib::markup_escape_text(description);
+        self.status.set_description(Some(&description));
         self.stack.set_visible_child_name("status");
     }
 

@@ -25,6 +25,8 @@ const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// For the whole request: the user is waiting for the account to be unlinked.
 const REVOKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a browser that connected may take to say what it wants.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 type OAuthClient =
@@ -200,7 +202,9 @@ impl GoogleAuthenticator {
     ) -> Result<AuthorizationCode, PortError> {
         loop {
             let (mut stream, _) = pending.listener.accept().await.map_err(PortError::new)?;
-            let Some(query) = read_request_query(&mut stream).await else {
+            // Browsers also connect ahead, without asking anything yet.
+            let query = tokio::time::timeout(REQUEST_TIMEOUT, read_request_query(&mut stream));
+            let Some(query) = query.await.ok().flatten() else {
                 // Not the redirect (e.g. a favicon request).
                 respond(&mut stream, "404 Not Found", "").await;
                 continue;
@@ -399,5 +403,33 @@ mod tests {
         let code = auth.receive_code(&pending).await.unwrap();
         browser.await.unwrap();
         assert_eq!(code.secret(), "the-code");
+    }
+    #[tokio::test]
+    async fn a_connection_without_a_request_does_not_hold_up_signing_in() {
+        let auth = GoogleAuthenticator::new(
+            ClientConfig {
+                client_id: "id".into(),
+                client_secret: "secret".into(),
+            },
+            crate::http_client(),
+            CallbackPage {
+                success: "ok".into(),
+                failure: "failed".into(),
+            },
+        );
+        let pending = auth.start().await.unwrap();
+        let url = Url::parse(pending.url()).unwrap();
+        let param = |name: &str| url.query_pairs().find(|(k, _)| k == name).unwrap().1;
+        let (redirect, state) = (param("redirect_uri"), param("state"));
+        // As browsers do, to be faster later.
+        let address = redirect.strip_prefix("http://").unwrap();
+        let _idle = TcpStream::connect(address).await.unwrap();
+        let answer = format!("{redirect}/?state={state}&code=c");
+        let browser = tokio::spawn(oauth2::reqwest::get(answer));
+
+        let code = tokio::time::timeout(REQUEST_TIMEOUT * 3, auth.receive_code(&pending)).await;
+
+        assert_eq!(code.unwrap().unwrap().secret(), "c");
+        assert!(browser.await.unwrap().unwrap().status().is_success());
     }
 }

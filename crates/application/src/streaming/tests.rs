@@ -181,6 +181,92 @@ async fn reads_of_the_same_blocks_at_once_download_them_once() {
 }
 
 #[tokio::test]
+async fn reads_waiting_for_the_same_blocks_fail_together() {
+    let w = world(Duration::from_secs(60));
+    let a = w.path(&["My Drive", "Docs", "a.txt"]).await;
+    let fs = w.fs();
+    fs.read(a.attr.id, 8, 1).await.unwrap(); // signed in
+    let before = w.drive.range_calls.load(Ordering::Relaxed);
+    w.drive.offline.store(true, Ordering::Relaxed);
+    w.drive.jitter.store(7, Ordering::Relaxed);
+
+    let read = |at| fs.read(a.attr.id, at, 2);
+    let (one, two, three) = tokio::join!(read(0), read(2), read(4));
+
+    assert!(one.is_err() && two.is_err() && three.is_err());
+    // Each one more would be another wait for the timeout.
+    assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), before + 1);
+    w.drive.offline.store(false, Ordering::Relaxed);
+    assert_eq!(read(2).await.unwrap(), b"23");
+}
+
+/// A cache on a full disk.
+struct FullCache;
+
+impl BlockCache for FullCache {
+    fn read(&self, _: &BlockKey, _: u64, _: Range<u64>) -> Result<Option<Vec<u8>>, PortError> {
+        Ok(None)
+    }
+    fn put(&self, _: &BlockKey, _: &[u8]) -> Result<(), PortError> {
+        Err(PortError::new("no space left"))
+    }
+    fn contains(&self, _: &BlockKey, _: u64) -> bool {
+        false
+    }
+    fn pin(&self, _: &[(DriveItemId, String)]) {}
+    fn forget(&self, _: &DriveItemId, _: &str) {}
+    fn usage(&self) -> u64 {
+        0
+    }
+    fn clear_except(&self, _: &[(DriveItemId, String)]) -> Result<u64, PortError> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_does_not_make_reads_download_the_same_again() {
+    let w = world(Duration::from_secs(60));
+    let a = w.path(&["My Drive", "Docs", "a.txt"]).await;
+    let fs = StreamingDrive::new(
+        &w.tokens,
+        &w.drive,
+        &FullCache,
+        &w.settings,
+        &w.staging,
+        &w.state,
+        &w.account,
+        &|| "conflict".into(),
+    );
+
+    let mut content = Vec::new();
+    for at in 0..20 {
+        content.extend(fs.read(a.attr.id, at, 1).await.unwrap());
+    }
+
+    assert_eq!(content, b"0123456789abcdefghij");
+    // Block 0, then 1 and 2 together.
+    assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn files_in_drive_named_like_temporary_ones_can_be_edited() {
+    let w = world_with(Duration::from_secs(60), |drive| {
+        drive.with_content("docs", "n", "notes~", "old")
+    });
+    let notes = w.path(&["My Drive", "Docs", "notes~"]).await.attr.id;
+    w.fs().hold(notes);
+    w.fs().open_write(notes, true).await.unwrap();
+    w.fs().write(notes, 0, b"my edit").unwrap();
+    w.fs().release(notes).unwrap();
+
+    assert_eq!(w.state.waiting().files, 1);
+    w.fs().upload_pending(Uploads::All).await;
+
+    assert_eq!(w.drive.content("n").as_deref(), Some("my edit"));
+    assert_eq!(w.state.waiting().files, 0);
+}
+
+#[tokio::test]
 async fn new_versions_never_get_stale_blocks() {
     let w = world(Duration::ZERO);
     let a = w.path(&["My Drive", "Docs", "a.txt"]).await;

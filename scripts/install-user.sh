@@ -16,7 +16,9 @@ BUILT="${CARGO_TARGET_DIR:-target}/release"
 if [ "${1:-}" = "--uninstall" ]; then
     rm -f "${BIN}/astradrive" "${BIN}/astradrive-gui" "${ICON}" \
         "${DATA}/applications/${APP_ID}.desktop" "${HOME}/.config/autostart/${APP_ID}.desktop"
-    make -s -C integrations/dolphin uninstall
+    if command -v make >/dev/null; then
+        make -s -C integrations/dolphin uninstall
+    fi
     echo "Removed. Settings and downloaded files are still in ~/.config, ~/.local/share and ~/.cache/astradrive."
 else
     cargo build --release --locked

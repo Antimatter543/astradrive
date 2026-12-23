@@ -7,6 +7,9 @@ use astradrive_application::ports::{PortError, SettingsRepository};
 use astradrive_domain::{AccountId, DriveItemId, Settings};
 use serde::{Deserialize, Serialize};
 
+/// Written by hand, as this setting is not in the app: a day at most.
+const MAX_POLL_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
 /// Stores settings in a TOML file. Missing values take the given defaults, so
 /// a missing file means default settings.
 pub struct TomlSettingsRepository {
@@ -77,7 +80,8 @@ impl SettingsRepository for TomlSettingsRepository {
             poll_interval_secs: file
                 .poll_interval_secs
                 .filter(|secs| *secs > 0)
-                .unwrap_or(defaults.poll_interval_secs),
+                .unwrap_or(defaults.poll_interval_secs)
+                .min(MAX_POLL_INTERVAL_SECS),
             notifications: file.notifications.unwrap_or(defaults.notifications),
             cache_limit: file.cache_limit_bytes.unwrap_or(defaults.cache_limit),
             offline: file

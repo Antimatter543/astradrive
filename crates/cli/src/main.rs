@@ -144,10 +144,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                     [("path", added.folder.display().to_string().into())]
                 )
             );
-            // The background process mounts it on its next round.
-            if let Some(client) = Client::connect().await {
-                let _ = client.sync_now().await;
-            }
+            wake_host().await;
         }
         Command::Account(AccountCommand::Status { email }) => {
             let services = Services::new(i18n).await?;
@@ -182,6 +179,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
                 .execute(&email, force)
                 .await
                 .map_err(app_error)?;
+            wake_host().await;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -212,6 +210,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
             let path = std::path::absolute(&path).unwrap_or(path);
             let local = LocalServices::new(i18n)?;
             set_sync_root(&local.settings, path.clone()).map_err(app_error)?;
+            wake_host().await;
             println!(
                 "{}",
                 i18n.tr_args(
@@ -236,8 +235,6 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
 
 /// Runs background sync in the foreground until interrupted.
 async fn daemon(i18n: &Localizer) -> Result<(), String> {
-    use tokio::signal::unix::{SignalKind, signal};
-
     let services = Arc::new(Services::new(i18n).await?);
     let interval = services
         .local
@@ -260,14 +257,17 @@ async fn daemon(i18n: &Localizer) -> Result<(), String> {
             [("secs", FluentValue::from(interval))]
         )
     );
-    let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate.recv() => {}
-    }
+    astradrive_composition::asked_to_end().await;
     host.shutdown().await;
     println!("{}", i18n.tr("cli-daemon-stopped"));
     Ok(())
+}
+
+/// Tells the background process, if it runs, to look at what changed now.
+async fn wake_host() {
+    if let Some(client) = Client::connect().await {
+        let _ = client.sync_now().await;
+    }
 }
 
 /// Offline items: given by their path inside a streamed account's folder.
@@ -295,12 +295,6 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
             [("path", path.display().to_string().into())],
         ))
     };
-    let wake = || async {
-        // The background process downloads (or releases) on its next round.
-        if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
-        }
-    };
     match command {
         OfflineCommand::Add { path } => {
             let (account, relative) = locate(&path)?;
@@ -312,7 +306,7 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
                 "{}",
                 i18n.tr_args("cli-offline-added", [("name", item.name.into())])
             );
-            wake().await;
+            wake_host().await;
         }
         OfflineCommand::Remove { path } => {
             let (account, relative) = locate(&path)?;
@@ -324,7 +318,7 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
                 "{}",
                 i18n.tr_args("cli-offline-removed", [("name", item.name.into())])
             );
-            wake().await;
+            wake_host().await;
         }
         OfflineCommand::List => {
             let mut any = false;
@@ -367,10 +361,7 @@ async fn cache(i18n: &Localizer, command: CacheCommand) -> Result<(), String> {
             "{}",
             i18n.tr_args("cli-cache-limit-set", [("limit", i18n.bytes(limit).into())])
         );
-        // The background process applies it on its next round.
-        if let Some(client) = Client::connect().await {
-            let _ = client.sync_now().await;
-        }
+        wake_host().await;
         return Ok(());
     }
     let services = Services::new(i18n).await?;

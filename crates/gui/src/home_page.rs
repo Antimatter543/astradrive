@@ -287,8 +287,9 @@ impl HomePage {
         let list = match self.ctx.services.local.list_accounts() {
             Ok(list) => list,
             Err(e) => {
-                self.error
-                    .set_description(Some(&self.ctx.i18n.app_error(&e)));
+                self.error.set_description(Some(&glib::markup_escape_text(
+                    &self.ctx.i18n.app_error(&e),
+                )));
                 return self.stack.set_visible_child_name("error");
             }
         };
@@ -654,6 +655,7 @@ impl HomePage {
                     let i18n = &page.ctx.i18n;
                     match result {
                         Ok(removed) => {
+                            spawn(wake_host(), |()| {});
                             let message = i18n.tr_args(
                                 "account-removed",
                                 [("email", removed.account.email.to_string().into())],

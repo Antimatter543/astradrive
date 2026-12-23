@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use md5::{Digest, Md5};
@@ -232,6 +232,8 @@ pub struct FakeDrive {
     pub fail_looks_after: AtomicUsize,
     /// Seed for random pauses before and after every request; 0: none.
     pub jitter: AtomicUsize,
+    /// Drive does not tell yet that what is in a trashed folder is trashed.
+    pub just_trashed: AtomicBool,
 }
 
 #[derive(Default)]
@@ -352,6 +354,7 @@ impl FakeDrive {
             expired: std::sync::atomic::AtomicBool::new(false),
             fail_looks_after: AtomicUsize::new(usize::MAX),
             jitter: AtomicUsize::new(0),
+            just_trashed: AtomicBool::new(false),
         }
     }
 
@@ -979,9 +982,9 @@ impl DriveService for FakeDrive {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, PortError> {
-        self.check(token)?;
-        self.pause().await;
         self.range_calls.fetch_add(1, Ordering::Relaxed);
+        self.pause().await;
+        self.check(token)?;
         let state = self.state();
         let content = state
             .contents
@@ -1114,6 +1117,7 @@ impl FakeDrive {
         let item = item.ok_or_else(|| PortError::not_found(format!("no item {id}")))?;
         let trashed = match state.bin.contains_key(id) {
             true => Trashed::Itself,
+            false if self.just_trashed.load(Ordering::Relaxed) => Trashed::No,
             false => Trashed::WithFolder,
         };
         Ok((item, trashed))

@@ -122,22 +122,10 @@ fn activate(app: &adw::Application, hidden: bool) {
         // process that exits without that leaves them dead ("not connected").
         let stopping = host.clone();
         app.connect_shutdown(move |_| ctx::runtime().block_on(stopping.shutdown()));
-        // Ending the session sends SIGTERM: quit the normal way.
+        // Ending the session sends a signal: quit the normal way.
         let (terminated, mut on_terminate) = tokio::sync::mpsc::unbounded_channel::<()>();
         ctx::runtime().spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            // SIGTERM ends the session; SIGINT is Ctrl+C in the terminal
-            // that started the app.
-            let (Ok(mut term), Ok(mut int)) = (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::interrupt()),
-            ) else {
-                return;
-            };
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = int.recv() => {}
-            }
+            astradrive_composition::asked_to_end().await;
             let _ = terminated.send(());
         });
         let quitting = app.downgrade();
@@ -227,7 +215,7 @@ fn show_error(window: &adw::ApplicationWindow, message: &str) {
     toolbar.set_content(Some(
         &adw::StatusPage::builder()
             .icon_name("dialog-error-symbolic")
-            .description(message)
+            .description(gtk::glib::markup_escape_text(message))
             .build(),
     ));
     window.set_content(Some(&toolbar));

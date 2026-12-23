@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::ports::PortError;
 
 /// Each variant tells front-ends what failed, so they can show a suitable message.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum AppError {
     #[error("no account with email {0}")]
     AccountNotFound(Email),

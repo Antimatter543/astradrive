@@ -1,6 +1,7 @@
 use std::time::SystemTime;
 
 use astradrive_domain::DriveItemId;
+use astradrive_domain::local_name::is_ignored;
 
 use super::PortError;
 
@@ -38,6 +39,14 @@ pub struct StagedFile {
     /// Moved to the trash here: once uploaded, so the trash has all of it, it
     /// is trashed in Drive.
     pub trashed: bool,
+}
+
+impl StagedFile {
+    /// Never uploaded: a temporary file of some program. Not if Drive has a
+    /// file of such a name, which can be edited like any other.
+    pub fn stays_here(&self) -> bool {
+        matches!(self.target, StagedTarget::New { .. }) && is_ignored(&self.name)
+    }
 }
 
 /// Local content of streamed files being written, kept until it is safely

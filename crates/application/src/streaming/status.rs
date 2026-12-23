@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use astradrive_domain::DriveItemId;
-use astradrive_domain::local_name::is_ignored;
 
 use super::{Content, NodeId, StagedTarget, StreamingDrive};
 use crate::ports::{Authenticator, BlockKey, CredentialStore, DriveService};
@@ -116,7 +115,7 @@ where
                     StagedTarget::Existing { id, .. } => Some(id.clone()),
                     StagedTarget::New { .. } => None,
                 };
-                let state = if is_ignored(&staging.file.name) {
+                let state = if staging.file.stays_here() {
                     FileState::Local
                 } else if staging.failed {
                     FileState::Failed

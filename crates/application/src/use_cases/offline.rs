@@ -212,7 +212,7 @@ where
                 index += count;
             }
             let complete = index >= blocks && downloaded > before;
-            if complete && is_md5(&file.version) && !self.is_whole(file) {
+            if complete && is_md5(&file.version) && !self.is_whole(file).await {
                 self.cache.forget(&file.id, &file.version);
                 return Err(changed_meanwhile());
             }
@@ -272,7 +272,7 @@ where
 
     /// Whether the blocks downloaded make up the version they are kept as:
     /// Drive sends what a file is now, which may be newer.
-    fn is_whole(&self, file: &OfflineFile) -> bool {
+    async fn is_whole(&self, file: &OfflineFile) -> bool {
         let mut hash = Md5::new();
         for index in 0..file.size.div_ceil(self.block_size) {
             let len = self.block_len(file, index);
@@ -280,6 +280,8 @@ where
                 Ok(Some(block)) => hash.update(&block),
                 _ => return false,
             }
+            // A large file takes seconds: others get their turn.
+            tokio::task::yield_now().await;
         }
         hex(hash) == file.version
     }

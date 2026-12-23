@@ -22,5 +22,5 @@ astradrive-adapter-sqlite = { path = "../adapter-sqlite" }
 astradrive-application = { path = "../application" }
 astradrive-domain = { path = "../domain" }
 astradrive-i18n = { path = "../i18n" }
-tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "signal", "sync", "time", "macros"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

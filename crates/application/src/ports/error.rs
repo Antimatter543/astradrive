@@ -1,12 +1,13 @@
 use std::error::Error;
+use std::sync::Arc;
 
 use thiserror::Error;
 
 /// Failure of an adapter behind a port. Opaque to the application layer.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 #[error("{source}")]
 pub struct PortError {
-    source: Box<dyn Error + Send + Sync>,
+    source: Arc<dyn Error + Send + Sync>,
     kind: Kind,
 }
 
@@ -64,7 +65,7 @@ impl PortError {
 
     fn of(kind: Kind, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self {
-            source: source.into(),
+            source: source.into().into(),
             kind,
         }
     }

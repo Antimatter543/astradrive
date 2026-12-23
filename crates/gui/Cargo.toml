@@ -22,7 +22,7 @@ astradrive-application = { path = "../application" }
 astradrive-composition = { path = "../composition" }
 astradrive-domain = { path = "../domain" }
 astradrive-i18n = { path = "../i18n" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
 
 [build-dependencies]
 glib-build-tools = "0.22"

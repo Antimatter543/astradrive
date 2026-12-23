@@ -30,7 +30,7 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **One host per session.** Owning the D-Bus name `io.github.antimatter543.AstraDrive.Sync` means "I run in the background": normally the app, or `astradrive daemon`. Everything else asks it over D-Bus. It must unmount before exiting (`SyncHost::shutdown`), or the folder is left dead ("not connected", errno 107); `clear_stale_mount` repairs that after a crash.
 
-**Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name. What changes here changes the listing in place (`list_child`, `unlist_child`): listing a folder of thousands again for each file copied into it took most of the time. Requests for blocks already being downloaded wait for them (`start_fetching`). Drive's downloads do not say which version they are: whole files are compared with their MD5, and parts of larger ones ask for the version now and then. What was copied to be edited is always compared.
+**Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name. What changes here changes the listing in place (`list_child`, `unlist_child`): listing a folder of thousands again for each file copied into it took most of the time. Requests for blocks already being downloaded wait for them, and fail with them (`start_fetching`). Drive's downloads do not say which version they are: whole files are compared with their MD5, and parts of larger ones ask for the version now and then. What was copied to be edited is always compared.
 
 **The index** (`streaming/index.rs`) is updated from Drive's change feed, whose answers may be older than what this computer did meanwhile. `Pending::confirmed` keeps those from being undone.
 
@@ -39,6 +39,7 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 **Writing** (`streaming/write.rs`, `streaming/upload.rs`). Every write goes to staging first; closing the file marks it complete. One still open is uploaded only once nothing was written to it for `open_quiet`, and again when it changes. New files wait for `new_file_quiet`, because programs save through temporary files renamed over the original. `next_step` looks at Drive before each upload. Things about Drive that are easy to get wrong:
 - Uploading into a trashed folder *succeeds*, and the file is unreachable. `usable_folder` checks the whole path first.
 - Moving something out of a trashed folder *succeeds*, and marks it as trashed itself. `move_item` restores it then.
+- What is in a folder just trashed counts as *not* trashed for 5 to 8 seconds. `look_around` asks about the folder too.
 - Restoring a folder also restores what was trashed in it *before*, even by itself.
 - An upload whose answer was lost may have worked. New files carry an ID reserved beforehand, and edits remember the MD5 sent, so a retry never duplicates or conflicts with itself.
 - Resumable uploads continue from the `Range` Drive reports, in multiples of 256 KiB.
@@ -53,7 +54,9 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **Locks.** `StreamState::details` before `table`, never after. Never call `table()` in an `if let`/`match` condition whose body locks again: the temporary lives until the end of the block, and it deadlocks.
 
-**GUI.** GTK stays on the main thread; work goes through `ctx::spawn`. A page's state is an `Rc` kept alive by its root widget (`keep_alive`), and closures hold only `Weak`. `home_page.rs` is the main screen. Icons and `data/style*.css` are embedded by `data/resources.gresource.xml`.
+**Blocking.** Hashing and syncing a large file takes seconds: in the mount it goes through `spawn_blocking`, in an upload it yields after each block.
+
+**GUI.** GTK stays on the main thread; work goes through `ctx::spawn`. A page's state is an `Rc` kept alive by its root widget (`keep_alive`), and closures hold only `Weak`. Text with names or errors in it is not markup: `plain_toast`, `use_markup(false)`, `markup_escape_text`; one `&` would leave it empty. `home_page.rs` is the main screen. Icons and `data/style*.css` are embedded by `data/resources.gresource.xml`.
 
 ## Trying it
 

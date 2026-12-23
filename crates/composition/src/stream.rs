@@ -15,7 +15,6 @@ use astradrive_application::streaming::{
     Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, SendChanges, StreamConfig, StreamError,
     StreamState, StreamingDrive, UpdateIndex, UploadOutcome, Uploads, Waiting,
 };
-use astradrive_domain::local_name::is_ignored;
 use astradrive_domain::{Account, StorageQuota};
 use astradrive_i18n::Localizer;
 
@@ -93,7 +92,7 @@ struct AccountStream {
     staging: Arc<DiskStaging>,
     account: Account,
     state: StreamState,
-    quota: Mutex<Option<(Instant, StorageQuota)>>,
+    quota: Mutex<Option<(Instant, Option<StorageQuota>)>>,
     events: EventSink,
     i18n: Localizer,
     conflict_label: Box<dyn Fn() -> String + Send + Sync>,
@@ -420,16 +419,15 @@ impl StreamBackend for AccountStream {
         if let Some((at, quota)) = *self.quota.lock().ok()?
             && at.elapsed() < QUOTA_TTL
         {
-            return Some(quota);
+            return quota;
         }
-        let info = self
-            .services
-            .account_status()
-            .execute(&self.account)
-            .await
-            .ok()?;
-        *self.quota.lock().ok()? = Some((Instant::now(), info.quota));
-        Some(info.quota)
+        let info = self.services.account_status().execute(&self.account).await;
+        let mut last = self.quota.lock().ok()?;
+        // Without a connection the last one known has to do: file managers
+        // ask in every folder, and each would wait for the timeout.
+        let quota = info.map_or_else(|_| last.and_then(|(_, q)| q), |info| Some(info.quota));
+        *last = Some((Instant::now(), quota));
+        quota
     }
 
     fn report(&self, error: &StreamError) {
@@ -629,7 +627,7 @@ fn open_staging(account: &Account) -> Result<DiskStaging, PortError> {
 /// Drive is mounted or not.
 pub(crate) fn waiting_uploads(account: &Account) -> Result<usize, PortError> {
     let staged = open_staging(account)?.list()?;
-    Ok(staged.iter().filter(|f| !is_ignored(&f.name)).count())
+    Ok(staged.iter().filter(|f| !f.stays_here()).count())
 }
 
 /// After a crash the mount point is left dead ("Transport endpoint is not

@@ -111,10 +111,12 @@ impl Pending {
                     _ if after.iter().any(comes_back) => false,
                     LocalChange::Trash { .. } => uploads.around.contains(&queued.id),
                     // What was in it has to be out of it first, also what
-                    // was still being uploaded into it.
+                    // is still being uploaded into it, or trashed once it is.
                     LocalChange::RemoveFolder => {
                         let was_in_it = |q: &QueuedChange| q.from.as_ref() == Some(&queued.id);
-                        uploads.any || self.queue.iter().any(was_in_it)
+                        uploads.any
+                            || uploads.around.contains(&queued.id)
+                            || self.queue.iter().any(was_in_it)
                     }
                     _ => false,
                 }
@@ -200,6 +202,8 @@ fn waits_for(later: &QueuedChange, earlier: &QueuedChange) -> bool {
         || (later.folder
             && matches!(later.change, LocalChange::Trash { .. })
             && !discards(earlier))
+        // Moved into it, and from there to the trash once it is uploaded.
+        || (later.change == LocalChange::RemoveFolder && earlier.needs() == Some(&later.id))
         // What was in a restored folder may have been moved out of it.
         || (earlier.folder && earlier.change == LocalChange::Restore)
 }

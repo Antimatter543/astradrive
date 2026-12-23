@@ -8,9 +8,9 @@ use std::future::Future;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use astradrive_application::streaming::{
     Entry, FileStatus, NodeAttr, NodeId, NodeKind, StreamError,
@@ -25,6 +25,8 @@ use fuser::{
 
 /// How long the kernel may reuse attributes and names before asking again.
 const TTL: Duration = Duration::from_secs(1);
+/// How long unmounting waits for files just closed to be saved.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const BLOCK_SIZE: u32 = 4096;
 const O_ACCMODE: i32 = 0o3;
 const O_TRUNC: i32 = 0o1000;
@@ -159,6 +161,8 @@ struct StreamFs<B> {
     runtime: tokio::runtime::Handle,
     owner: Owner,
     listings: Listings,
+    /// How many files are being closed.
+    closing: Arc<AtomicUsize>,
 }
 
 /// What each open folder had in it when its listing began: read in several
@@ -172,6 +176,13 @@ impl<B: StreamBackend> StreamFs<B> {
         F: Future<Output = ()> + Send + 'static,
     {
         self.runtime.spawn(task(self.backend.clone(), self.owner));
+    }
+
+    /// The same for what takes long on this computer's disk, apart so other
+    /// requests go on meanwhile.
+    fn spawn_blocking(&self, task: impl FnOnce(&B) + Send + 'static) {
+        let backend = self.backend.clone();
+        self.runtime.spawn_blocking(move || task(&backend));
     }
 }
 
@@ -311,11 +322,14 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
             return reply.ok();
         }
         // Saves the content for good, which for a large file takes a while.
-        self.spawn(|backend, _| async move {
+        self.closing.fetch_add(1, Ordering::SeqCst);
+        let closing = self.closing.clone();
+        self.spawn_blocking(move |backend| {
             match backend.close_write(ino.0) {
                 Ok(()) => reply.ok(),
-                Err(e) => reply.error(errno(&*backend, &e)),
+                Err(e) => reply.error(errno(backend, &e)),
             }
+            closing.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -327,7 +341,7 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
             return reply.error(Errno::NO_XATTR);
         };
         // Looks on disk for how much of the file is there.
-        self.spawn(|backend, _| async move {
+        self.spawn_blocking(move |backend| {
             let value = backend.status(ino.0).and_then(|s| match name.as_str() {
                 "state" => Some(s.state.as_str().to_owned()),
                 "pinned" => Some(s.pinned.as_str().to_owned()),
@@ -353,11 +367,9 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.spawn(|backend, _| async move {
-            match backend.sync(ino.0) {
-                Ok(()) => reply.ok(),
-                Err(e) => reply.error(errno(&*backend, &e)),
-            }
+        self.spawn_blocking(move |backend| match backend.sync(ino.0) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(backend, &e)),
         });
     }
 
@@ -554,8 +566,23 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
     }
 }
 
-/// A mounted filesystem; dropping it unmounts.
-pub struct Mount(#[allow(dead_code)] fuser::BackgroundSession);
+/// A mounted filesystem. Dropping it unmounts, once the files just closed are
+/// saved (`close` does not wait for that): one cut off here would be taken for
+/// half written later.
+pub struct Mount {
+    session: Option<fuser::BackgroundSession>,
+    closing: Arc<AtomicUsize>,
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        drop(self.session.take());
+        let begun = Instant::now();
+        while self.closing.load(Ordering::SeqCst) > 0 && begun.elapsed() < CLOSE_TIMEOUT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 /// Mounts `backend` at `mountpoint` (an existing, empty folder). Requests are
 /// answered on `runtime`.
@@ -565,6 +592,7 @@ pub fn mount<B: StreamBackend>(
     runtime: tokio::runtime::Handle,
 ) -> io::Result<Mount> {
     let owner = std::fs::metadata(mountpoint)?;
+    let closing = Arc::<AtomicUsize>::default();
     let fs = StreamFs {
         backend,
         runtime,
@@ -573,6 +601,7 @@ pub fn mount<B: StreamBackend>(
             gid: owner.gid(),
         },
         listings: Listings::default(),
+        closing: closing.clone(),
     };
     let mut config = Config::default();
     config.mount_options = vec![
@@ -582,7 +611,8 @@ pub fn mount<B: StreamBackend>(
         MountOption::NoSuid,
         MountOption::NoDev,
     ];
-    fuser::spawn_mount(fs, mountpoint, &config).map(Mount)
+    let session = Some(fuser::spawn_mount(fs, mountpoint, &config)?);
+    Ok(Mount { session, closing })
 }
 
 #[cfg(test)]
@@ -597,7 +627,12 @@ mod tests {
 
     /// A folder with one file, `hello.txt`, and those named after numbers.
     #[derive(Default)]
-    struct OneFile(Mutex<Vec<u64>>);
+    struct OneFile {
+        numbers: Mutex<Vec<u64>>,
+        closed: AtomicUsize,
+    }
+
+    const CLOSE: Duration = Duration::from_millis(500);
 
     impl OneFile {
         fn hello() -> Entry {
@@ -631,7 +666,7 @@ mod tests {
             }
         }
         async fn list(&self, _: NodeId) -> Result<Vec<Entry>, StreamError> {
-            let more = self.0.lock().unwrap().clone().into_iter();
+            let more = self.numbers.lock().unwrap().clone().into_iter();
             Ok(more
                 .map(|n| {
                     let mut entry = Self::hello();
@@ -646,7 +681,7 @@ mod tests {
             if name == "hello.txt" {
                 return Ok(Some(Self::hello()));
             }
-            let known = |n: &u64| self.0.lock().unwrap().contains(n);
+            let known = |n: &u64| self.numbers.lock().unwrap().contains(n);
             Ok(name.parse().ok().filter(known).map(|_| Self::hello()))
         }
         async fn read(&self, _: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
@@ -661,15 +696,18 @@ mod tests {
             Err(StreamError::NotPermitted)
         }
         async fn open_write(&self, _: NodeId, _: bool) -> Result<(), StreamError> {
-            Err(StreamError::NotPermitted)
+            Ok(())
         }
-        fn write(&self, _: NodeId, _: u64, _: &[u8]) -> Result<u32, StreamError> {
-            Err(StreamError::NotPermitted)
+        fn write(&self, _: NodeId, _: u64, data: &[u8]) -> Result<u32, StreamError> {
+            Ok(u32::try_from(data.len()).unwrap())
         }
         async fn set_len(&self, _: NodeId, _: u64) -> Result<(), StreamError> {
-            Err(StreamError::NotPermitted)
+            Ok(())
         }
+        /// As if the disk were slow.
         fn close_write(&self, _: NodeId) -> Result<(), StreamError> {
+            std::thread::sleep(CLOSE);
+            self.closed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn sync(&self, _: NodeId) -> Result<(), StreamError> {
@@ -682,7 +720,10 @@ mod tests {
             Err(StreamError::NotPermitted)
         }
         async fn unlink(&self, _: NodeId, name: &str) -> Result<(), StreamError> {
-            self.0.lock().unwrap().retain(|n| n.to_string() != name);
+            self.numbers
+                .lock()
+                .unwrap()
+                .retain(|n| n.to_string() != name);
             Ok(())
         }
         async fn rmdir(&self, _: NodeId, _: &str) -> Result<(), StreamError> {
@@ -744,7 +785,10 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let dir = tempfile::tempdir_in(home.unwrap()).unwrap();
-        let files = OneFile(Mutex::new((0..3000).collect()));
+        let files = OneFile {
+            numbers: Mutex::new((0..3000).collect()),
+            ..OneFile::default()
+        };
         let _mounted = mount(Arc::new(files), dir.path(), runtime.handle().clone()).unwrap();
 
         // As `rm -r` does: far more than fit in one answer.
@@ -756,5 +800,32 @@ mod tests {
         }
 
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    /// Needs FUSE (`fusermount3`).
+    #[test]
+    #[ignore = "needs FUSE; run with --ignored"]
+    fn closing_files_holds_up_nothing_but_unmounting() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let dir = tempfile::tempdir_in(home.unwrap()).unwrap();
+        let numbers = Mutex::new((0..3).collect());
+        let files = Arc::new(OneFile {
+            numbers,
+            ..OneFile::default()
+        });
+        let mounted = mount(files.clone(), dir.path(), runtime.handle().clone()).unwrap();
+        for name in ["0", "1", "2"] {
+            std::fs::write(dir.path().join(name), "saved").unwrap();
+        }
+
+        let begun = Instant::now();
+        assert!(dir.path().join("hello.txt").exists());
+        assert!(begun.elapsed() < CLOSE / 2);
+
+        drop(mounted);
+        assert_eq!(files.closed.load(Ordering::SeqCst), 3);
     }
 }

@@ -429,6 +429,7 @@ async fn mix(seed: u64, elsewhere: bool) {
             random ^= random << 17;
             usize::try_from(random >> 8).unwrap() % n
         };
+        let mut folder_restored = false;
         for step in 0..40 {
             if elsewhere && pick(4) == 0 {
                 w.change_elsewhere(step, &mut pick);
@@ -484,6 +485,7 @@ async fn mix(seed: u64, elsewhere: bool) {
                         let trashed = w.fs().list(files).await.unwrap();
                         let entry = (!trashed.is_empty()).then(|| &trashed[pick(trashed.len())]);
                         if let Some(name) = entry.map(|e| e.name.clone()) {
+                            folder_restored |= !name.contains('.');
                             let to = format!("{folder}/r{step}{}", ext(&name).unwrap_or_default());
                             w.take_from_trash(&name, &format!("My Drive{to}")).await;
                         }
@@ -496,8 +498,14 @@ async fn mix(seed: u64, elsewhere: bool) {
         w.set_offline(false);
         w.fake().lose_answers.store(0, Ordering::Relaxed);
         w.update().await.unwrap();
+        let as_wanted = |mut names: Vec<String>| {
+            // Drive brings back with a folder what was trashed in it before.
+            names.retain(|name| !folder_restored || wanted.contains(name));
+            names == wanted
+        };
         if !elsewhere {
-            assert_eq!(w.shown().await, wanted, "seed {seed}: undone by an update");
+            let shown = w.shown().await;
+            assert!(as_wanted(shown), "seed {seed}: undone by an update");
         }
         // Some changes wait for uploads, and the other way round.
         for _ in 0..3 {
@@ -508,7 +516,7 @@ async fn mix(seed: u64, elsewhere: bool) {
         assert_eq!(w.drive.queued(), 0, "seed {seed}");
         assert_eq!(w.state.waiting().files, 0, "seed {seed}");
         if !elsewhere {
-            assert_eq!(w.in_drive(), wanted, "seed {seed}: in Drive");
+            assert!(as_wanted(w.in_drive()), "seed {seed}: in Drive");
         }
         w.update().await.unwrap();
         // A number given for a clash that is over by now stays.
@@ -948,4 +956,31 @@ async fn a_folder_changed_here_shows_the_same_once_listed_again() {
             assert_eq!(ids(now), ids(again), "step {step}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_folder_is_not_removed_before_what_went_through_it_arrived() {
+    let w = offline().await;
+    w.mkdir("My Drive/New").await;
+    let b = w.dir("My Drive/Old/b.txt").await;
+    w.open(b, true).await;
+    w.fs().write(b, 0, b"edited").unwrap();
+    w.fs().release(b).unwrap();
+    w.set_offline(false);
+    w.send().await.unwrap();
+    w.mv("My Drive/Old/b.txt", "My Drive/New/b.txt").await;
+    w.to_trash("My Drive/New/b.txt").await;
+    let my_drive = w.dir("My Drive").await;
+    w.fs().rmdir(my_drive, "New").await.unwrap();
+
+    // Several are sent at once.
+    w.fake().jitter.store(3, Ordering::Relaxed);
+    let changes = SendChanges::new(&w.tokens, &w.drive, &w.state);
+    let (one, two) = tokio::join!(changes.next(&w.account), changes.next(&w.account));
+
+    assert_eq!(one.unwrap().unwrap().len(), 0);
+    assert!(two.is_none(), "sent before the file arrived there");
+    w.fake().jitter.store(0, Ordering::Relaxed);
+    assert_eq!(w.finish().await, [""; 0]);
+    assert!(!w.has("/New") && !w.has("/Old/b.txt"));
 }

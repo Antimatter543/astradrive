@@ -597,7 +597,7 @@ async fn an_edit_and_a_rename_sent_side_by_side() {
 #[tokio::test]
 async fn after_a_lost_answer() {
     let mut bad = std::collections::BTreeMap::<&str, (usize, String)>::new();
-    for op in ["rm", "over", "edit+rm", "edit+over"] {
+    for op in ["rm", "over", "edit+rm", "edit+over", "renamed"] {
         for seed in 1..300usize {
             let w = World::new();
             w.update().await.unwrap();
@@ -610,6 +610,9 @@ async fn after_a_lost_answer() {
                 w.fs().write(one, 0, b"second").unwrap();
                 w.fs().release(one).unwrap();
             }
+            if op == "renamed" {
+                w.mv("My Drive/Docs/one.txt", "My Drive/Docs/two.txt").await;
+            }
             w.fake().jitter.store(seed * 7919, Ordering::Relaxed);
             let fs = w.fs();
             tokio::join!(fs.upload_pending(Uploads::All), async {
@@ -618,6 +621,9 @@ async fn after_a_lost_answer() {
                 }
                 if op.ends_with("rm") {
                     let _ = w.fs().unlink(docs, "one.txt").await;
+                } else if op == "renamed" {
+                    w.mv("My Drive/Docs/two.txt", "My Drive/Docs/three.txt")
+                        .await;
                 } else {
                     let _ = w.fs().rename(docs, "one.txt", docs, "a.txt").await;
                 }
@@ -636,7 +642,7 @@ async fn after_a_lost_answer() {
                 .collect();
             if names
                 .iter()
-                .any(|n| n == "one.txt" || n.contains("conflict"))
+                .any(|n| n == "one.txt" || n == "two.txt" || n.contains("conflict"))
             {
                 let e = bad.entry(op).or_default();
                 e.0 += 1;

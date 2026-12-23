@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use astradrive_domain::local_name::{assign_names, google_doc_shortcut, is_ignored, local_name};
+use astradrive_domain::local_name::{assign_names, google_doc_shortcut, local_name};
 use astradrive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
 use md5::{Digest, Md5};
 
@@ -316,7 +316,7 @@ impl Table {
     /// was when that began.
     fn on_their_way(&self) -> (Vec<DriveItemId>, bool) {
         let staged = self.staged.values();
-        let expected = staged.filter(|s| s.dirty() && !s.failed && !is_ignored(&s.file.name));
+        let expected = staged.filter(|s| s.dirty() && !s.failed && !s.file.stays_here());
         let (mut places, mut begun) = (Vec::new(), !self.uploading.is_empty());
         for staging in expected {
             places.push(staging.place().clone());
@@ -518,18 +518,29 @@ impl Table {
     }
 }
 
-/// Blocks of a file being downloaded; locked until they are here.
+/// Locked until a download is done; then why it failed, if it did.
+type Downloaded = Arc<tokio::sync::Mutex<Option<AppError>>>;
+
+/// Blocks downloaded that could not be cached, as on a full disk: programs
+/// read a few at a time, and would download them again each time.
+struct Uncached {
+    /// The first of them.
+    from: BlockKey,
+    data: Vec<u8>,
+}
+
+/// Blocks of a file being downloaded.
 struct Fetching {
     file: DriveItemId,
     blocks: Range<u64>,
-    done: Arc<tokio::sync::Mutex<()>>,
+    done: Downloaded,
 }
 
 /// Dropped once the blocks are here, or will not come.
 struct FetchClaim<'a> {
     state: &'a StreamState,
-    _fetching: tokio::sync::OwnedMutexGuard<()>,
-    done: Arc<tokio::sync::Mutex<()>>,
+    result: tokio::sync::OwnedMutexGuard<Option<AppError>>,
+    done: Downloaded,
 }
 
 impl Drop for FetchClaim<'_> {
@@ -551,6 +562,7 @@ pub struct StreamState {
     details: Mutex<()>,
     offline_items: Mutex<status::OfflineItems>,
     fetching: Mutex<Vec<Fetching>>,
+    uncached: Mutex<Option<Uncached>>,
 }
 
 impl StreamState {
@@ -574,6 +586,7 @@ impl StreamState {
             details: Mutex::default(),
             offline_items: Mutex::default(),
             fetching: Mutex::default(),
+            uncached: Mutex::default(),
         }
     }
 
@@ -605,16 +618,16 @@ impl StreamState {
         &self,
         file: &DriveItemId,
         blocks: Range<u64>,
-    ) -> Result<FetchClaim<'_>, Arc<tokio::sync::Mutex<()>>> {
+    ) -> Result<FetchClaim<'_>, Downloaded> {
         let mut fetching = self.fetching.lock().unwrap_or_else(PoisonError::into_inner);
         let covers = |f: &&Fetching| f.file == *file && f.blocks.contains(&blocks.start);
         if let Some(other) = fetching.iter().find(covers) {
             return Err(other.done.clone());
         }
-        let done = Arc::new(tokio::sync::Mutex::new(()));
+        let done = Downloaded::default();
         let claim = FetchClaim {
             state: self,
-            _fetching: done.clone().try_lock_owned().expect("nobody else has it"),
+            result: done.clone().try_lock_owned().expect("nobody else has it"),
             done: done.clone(),
         };
         fetching.push(Fetching {
@@ -625,11 +638,24 @@ impl StreamState {
         Ok(claim)
     }
 
+    /// Part of a block that could not be cached, if it is still here.
+    fn uncached(&self, key: &BlockKey, block_size: u64, part: &Range<u64>) -> Option<Vec<u8>> {
+        let uncached = self.uncached.lock().ok()?;
+        let Uncached { from, data } = uncached.as_ref()?;
+        if (&from.file, &from.version) != (&key.file, &key.version) {
+            return None;
+        }
+        let start = key.index.checked_sub(from.index)? * block_size;
+        let end = usize::try_from(start + part.end).ok()?;
+        let start = usize::try_from(start + part.start).ok()?;
+        data.get(start..end).map(<[u8]>::to_vec)
+    }
+
     /// Whether there is or may soon be something to upload.
     pub fn may_upload(&self) -> bool {
         let table = self.table();
         let mut staged = table.staged.values();
-        !table.writers.is_empty() || staged.any(|s| s.dirty() && !is_ignored(&s.file.name))
+        !table.writers.is_empty() || staged.any(|s| s.dirty() && !s.file.stays_here())
     }
 
     /// What was written here and is not in Drive yet, leaving out files that
@@ -637,7 +663,7 @@ impl StreamState {
     pub fn waiting(&self) -> Waiting {
         let mut waiting = Waiting::default();
         for staging in self.table().staged.values() {
-            if staging.dirty() && !is_ignored(&staging.file.name) {
+            if staging.dirty() && !staging.file.stays_here() {
                 waiting.files += 1;
                 if staging.failed {
                     waiting.failed.push(staging.file.name.clone());
@@ -652,7 +678,7 @@ impl StreamState {
         let table = self.table();
         let staged = table.staged.values();
         staged
-            .filter(|s| s.dirty() && !is_ignored(&s.file.name))
+            .filter(|s| s.dirty() && !s.file.stays_here())
             .map(|s| s.place().clone())
             .collect()
     }
@@ -868,19 +894,24 @@ where
             let part = offset.max(start) - start..end.min(start + block_size) - start;
             loop {
                 let cached = self.cache.read(&key, len, part.clone());
-                if let Some(data) = cached.map_err(AppError::Storage)? {
+                let cached = cached.map_err(AppError::Storage)?;
+                let cached = cached.or_else(|| self.state.uncached(&key, block_size, &part));
+                if let Some(data) = cached {
                     out.extend(data);
                     break;
                 }
                 // The kernel reads ahead, with several requests at once.
-                let _mine = match self.state.start_fetching(id, index..index + ahead) {
+                let mut mine = match self.state.start_fetching(id, index..index + ahead) {
                     Ok(mine) => mine,
-                    Err(other) => {
-                        let _done = other.lock().await;
-                        continue;
-                    }
+                    // It would fail alike, after another timeout.
+                    Err(other) => match &*other.lock().await {
+                        Some(e) => return Err(e.clone()),
+                        None => continue,
+                    },
                 };
-                let block = self.fetch(id, version, index, file_size, ahead).await?;
+                let block = self.fetch(id, version, index, file_size, ahead).await;
+                *mine.result = block.as_ref().err().cloned();
+                let block = block?;
                 let part = usize::try_from(part.start).unwrap_or(0)
                     ..usize::try_from(part.end).unwrap_or(0);
                 out.extend_from_slice(&block[part]);
@@ -936,12 +967,13 @@ where
             )));
         }
         let block_len = usize::try_from(block_size).unwrap_or(usize::MAX);
-        for (n, chunk) in data.chunks(block_len).enumerate() {
-            // Only slower the next time, e.g. on a full disk.
-            let _ = self.cache.put(&key(index + n as u64), chunk);
+        let mut chunks = data.chunks(block_len).zip(index..);
+        let cached = chunks.all(|(chunk, index)| self.cache.put(&key(index), chunk).is_ok());
+        let block = data[..block_len.min(data.len())].to_vec();
+        if let Ok(mut uncached) = self.state.uncached.lock() {
+            let from = key(index);
+            *uncached = (!cached).then_some(Uncached { from, data });
         }
-        let mut block = data;
-        block.truncate(block_len);
         Ok(block)
     }
 

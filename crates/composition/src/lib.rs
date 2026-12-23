@@ -5,6 +5,7 @@ pub mod host;
 pub mod stream;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +36,43 @@ const INDEX_FILE: &str = "drive-index.sqlite3";
 /// Default sync folder, inside the home directory.
 const DEFAULT_SYNC_DIR: &str = "GoogleDrive";
 
+/// Waits until this process is asked to end: by the session (SIGTERM), Ctrl+C
+/// (SIGINT), or the terminal it was started in closing (SIGHUP, unless told to
+/// ignore that, as by `nohup`).
+pub async fn asked_to_end() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status.lines().find_map(|l| l.strip_prefix("SigIgn:"));
+    let ignored = ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    let nohup = ignored.is_some_and(|mask| mask & 1 != 0);
+    let mut waiting = tokio::task::JoinSet::new();
+    for (kind, wanted) in [
+        (SignalKind::terminate(), true),
+        (SignalKind::interrupt(), true),
+        (SignalKind::hangup(), !nohup),
+    ] {
+        if wanted && let Ok(mut signal) = signal(kind) {
+            waiting.spawn(async move { signal.recv().await });
+        }
+    }
+    if waiting.join_next().await.is_none() {
+        std::future::pending::<()>().await; // Not one could be listened for.
+    }
+}
+
+/// Makes this program's folders, readable by nobody else.
+fn make_folders() -> std::io::Result<()> {
+    use astradrive_adapter_config::{cache_dir, config_dir, data_dir};
+    for dir in [config_dir(), data_dir(), cache_dir()]
+        .into_iter()
+        .flatten()
+    {
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Adapters that only touch local files. Enough for commands that need no
 /// network or keyring access.
 pub struct LocalServices {
@@ -48,8 +86,11 @@ impl LocalServices {
     pub fn new(i18n: &Localizer) -> Result<Self, String> {
         let no_config_dir = || i18n.tr("error-no-config-dir");
         let data = astradrive_adapter_config::data_dir().ok_or_else(no_config_dir)?;
-        let index = SqliteDriveIndex::open(&data.join(INDEX_FILE))
-            .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
+        let storage =
+            |details: String| i18n.tr_args("error-storage", [("details", details.into())]);
+        make_folders().map_err(|e| storage(e.to_string()))?;
+        let index = SqliteDriveIndex::open(&data.join(INDEX_FILE));
+        let index = index.map_err(|e| storage(e.to_string()))?;
         Ok(Self {
             accounts: TomlAccountRepository::in_config_dir().ok_or_else(no_config_dir)?,
             settings: TomlSettingsRepository::in_config_dir(default_settings(i18n)?)
