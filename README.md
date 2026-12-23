@@ -3,7 +3,7 @@
 <p align="center">A free, open-source Google Drive client for Linux.<br>Your Drive as a normal folder, including without internet.</p>
 <p align="center"><a href="https://raeduslabs.com/astradrive/">Website</a> · <a href="#install">Install</a> · <a href="#questions">Questions</a></p>
 
-<p align="center"><img src="docs/images/home.webp" alt="AstraDrive's window: up to date, with the account, Available Offline and Google Drive Trash" width="620"></p>
+<p align="center"><img src="docs/images/home.webp" alt="AstraDrive's window: up to date, with the account, Activity, Available Offline and Google Drive Trash" width="592"></p>
 
 Google has no Drive app for Linux. AstraDrive does there what Google Drive for desktop does on Windows:
 
@@ -19,10 +19,15 @@ It speaks English, Portuguese and Spanish.
 
 <p align="center"><img src="docs/images/dolphin.webp" alt="Google Drive files in KDE's Dolphin: ticks on offline files, clouds on online-only ones, and Available Offline in the menu" width="620"></p>
 
+<p align="center">
+<img src="docs/images/activity.webp" alt="The Activity page: a file changed in two places at the top, then what was uploaded and changed today" width="49%">
+<img src="docs/images/conflict.webp" alt="Changed in Two Places: open this computer's version or Google Drive's, keep one of them, or keep both" width="49%">
+</p>
+
 ## How it treats your files
 
 - Nothing is ever deleted for good: deleting a file moves it to Google Drive's trash, where it stays for 30 days.
-- A file changed in two places is kept twice, never overwritten.
+- A file changed in two places is kept twice, never overwritten, until you choose which version to keep.
 - What you save is written to the computer's disk first, and is only removed from there once Google confirms it has the same content. It survives crashes, restarts and lost connections.
 - If a file's folder was deleted elsewhere while you were editing, the file goes to the nearest folder that still exists, and you are told.
 
