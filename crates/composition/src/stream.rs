@@ -164,9 +164,14 @@ impl AccountStream {
     /// Failures are told once, until it works again.
     async fn update_index(&self) {
         let index = &*self.services.local.index;
-        let result = UpdateIndex::new(&self.services.tokens, &self.services.drive, index)
-            .execute(&self.account)
-            .await;
+        let result = UpdateIndex::new(
+            &self.services.tokens,
+            &self.services.drive,
+            index,
+            self.drive.local_changes(),
+        )
+        .execute(&self.account)
+        .await;
         let account = self.account.email.to_string();
         let now = match &result {
             Ok(_) => Health {
@@ -412,6 +417,11 @@ impl StreamMount {
             .health
             .lock()
             .map_or_else(|_| Health::default(), |h| h.clone())
+    }
+
+    /// Whether a program has a file open for writing.
+    pub fn writing(&self) -> bool {
+        self.stream.state.writing()
     }
 
     pub fn waiting(&self) -> Waiting {

@@ -30,9 +30,10 @@ use astradrive_domain::local_name::{
     assign_names_keeping, google_doc_shortcut, is_ignored, local_name,
 };
 use astradrive_domain::{Account, DriveItem, DriveItemId, DriveKind, ItemKind};
+use md5::{Digest, Md5};
 
 use crate::ports::{
-    Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, PortError,
+    AccessToken, Authenticator, BlockCache, BlockKey, CredentialStore, DriveService, PortError,
     SettingsRepository, StagedFile, StagedTarget, StagingArea,
 };
 use crate::{AppError, TokenProvider};
@@ -123,6 +124,9 @@ pub struct StreamConfig {
     pub retry_backoff: Duration,
     /// The same when there was no connection at all.
     pub offline_backoff: Duration,
+    /// What Drive has of a file is looked at again when transferring its
+    /// content takes longer than this: it may change meanwhile.
+    pub recheck_after: Duration,
 }
 
 impl Default for StreamConfig {
@@ -135,6 +139,7 @@ impl Default for StreamConfig {
             open_quiet: Duration::from_secs(10),
             retry_backoff: Duration::from_secs(60),
             offline_backoff: Duration::from_secs(15),
+            recheck_after: Duration::from_secs(5),
         }
     }
 }
@@ -276,6 +281,11 @@ struct Table {
     usable_folders: HashMap<DriveItemId, Instant>,
     /// Ids for the next new files.
     reserved_ids: Vec<DriveItemId>,
+    /// Files that may be in Drive though what they were for is gone (deleted
+    /// here before Drive's answer came): to trash.
+    orphans: Vec<DriveItemId>,
+    /// When each file read was last seen at the version shown.
+    checked: HashMap<DriveItemId, Instant>,
     /// Children that exist only on this computer, per folder.
     local_children: HashMap<NodeId, Vec<(String, NodeId)>>,
     next: NodeId,
@@ -497,6 +507,11 @@ impl StreamState {
             staging.retry_after = None;
             staging.attempts = 0;
         }
+    }
+
+    /// Whether a program has a file open for writing.
+    pub fn writing(&self) -> bool {
+        !self.table().writers.is_empty()
     }
 
     /// What was written here and is not in Drive yet, leaving out files that
@@ -816,17 +831,47 @@ where
                 "file changed while being read",
             )));
         }
+        // Drive sends what the file is now, not the version asked about.
+        let whole = index == 0 && count == last + 1;
+        let current = if whole && is_md5(version) {
+            md5_of(&data) == version
+        } else {
+            self.is_current(&token, id, version).await
+        };
+        if !current {
+            self.cache.forget(id, version);
+            return Err(AppError::Drive(PortError::new(
+                "file changed while being read",
+            )));
+        }
         let mut first = None;
         for (n, chunk) in data
             .chunks(usize::try_from(block_size).unwrap_or(usize::MAX))
             .enumerate()
         {
-            self.cache
-                .put(&key(index + n as u64), chunk)
-                .map_err(AppError::Storage)?;
+            // Only slower the next time, e.g. on a full disk.
+            let _ = self.cache.put(&key(index + n as u64), chunk);
             first.get_or_insert_with(|| chunk.to_vec());
         }
         Ok(first.unwrap_or_default())
+    }
+
+    /// Whether a file is still at `version` in Drive. Not asked every time,
+    /// and taken for granted if Drive does not answer.
+    async fn is_current(&self, token: &AccessToken, id: &DriveItemId, version: &str) -> bool {
+        let checked = self.state.table().checked.get(id).copied();
+        if checked.is_some_and(|at| at.elapsed() < self.state.config.recheck_after) {
+            return true;
+        }
+        match self.drive.item(token, id).await {
+            Ok(item) if version_of(&item) != version => false,
+            Ok(_) => {
+                let mut table = self.state.table();
+                table.checked.insert(id.clone(), Instant::now());
+                true
+            }
+            Err(_) => true,
+        }
     }
 
     /// Lists the next folder waiting to be listed in the background, if any
@@ -1015,8 +1060,22 @@ where
                 StagedTarget::New { id, .. } => id.as_ref().map(ToString::to_string),
                 StagedTarget::Existing { .. } => None,
             })
+            .chain(table.orphans.iter().map(ToString::to_string))
             .collect();
         children.retain(|(key, ..)| !arrived.contains(key));
+        // New files not uploaded yet (or never: editors' temporary files).
+        let pending: Vec<(String, String)> = table
+            .staged
+            .values()
+            .filter(|s| {
+                let parent = match &s.file.target {
+                    StagedTarget::New { parent, .. } => Some(parent),
+                    StagedTarget::Existing { .. } => None,
+                };
+                parent.is_some() && parent == folder_id.as_ref()
+            })
+            .map(|s| (s.file.key.clone(), s.file.name.clone()))
+            .collect();
         let mut record = None;
         let mut names: Vec<String> = children.iter().map(|c| c.1.clone()).collect();
         if let Some(names_at) = names_at {
@@ -1024,15 +1083,26 @@ where
                 .iter()
                 .map(|(key, name, ..)| (DriveItemId::new(key.as_str()), name.clone()))
                 .collect();
-            let assigned =
-                assign_names_keeping(items.iter().map(|(id, n)| (id, n.clone())), |id| {
-                    table
-                        .by_key
-                        .get(&(dir, id.to_string()))
-                        .and_then(|node| table.shown.get(node))
-                        .or_else(|| recorded.get(id))
-                        .cloned()
-                });
+            // They were here first: a file of the same name that appears in
+            // Drive meanwhile gets a number, and saving again saves to them.
+            let waiting: HashMap<DriveItemId, String> = pending
+                .iter()
+                .map(|(key, name)| (DriveItemId::new(format!("staged:{key}")), name.clone()))
+                .collect();
+            let all = items.iter().map(|(id, name)| (id, name)).chain(&waiting);
+            let mut assigned = assign_names_keeping(all.map(|(id, n)| (id, n.clone())), |id| {
+                if let Some(name) = waiting.get(id) {
+                    return Some(name.clone());
+                }
+                table
+                    .by_key
+                    .get(&(dir, id.to_string()))
+                    .and_then(|node| table.shown.get(node))
+                    .or_else(|| recorded.get(id))
+                    .filter(|name| !waiting.values().any(|w| w == *name))
+                    .cloned()
+            });
+            assigned.retain(|id, _| !waiting.contains_key(id));
             names = items.iter().map(|(id, _)| assigned[id].clone()).collect();
             let wanted = names_to_record(&items, &assigned);
             if wanted != recorded {
@@ -1052,27 +1122,16 @@ where
             table.nodes.insert(id, Node { content, modified });
             listing.push((name, id));
         }
-        // New files not uploaded yet (or never: editors' temporary files).
-        if let Some(folder) = folder_id {
-            let pending: Vec<(String, String)> = table
-                .staged
-                .values()
-                .filter(
-                    |s| matches!(&s.file.target, StagedTarget::New { parent, .. } if *parent == folder),
-                )
-                .map(|s| (s.file.key.clone(), s.file.name.clone()))
-                .collect();
-            for (key, name) in pending {
-                let id = table.node_for(dir, format!("staged:{key}"));
-                table.nodes.insert(
-                    id,
-                    Node {
-                        content: Content::Staged(key),
-                        modified: self.state.mounted_at,
-                    },
-                );
-                listing.push((name, id));
-            }
+        for (key, name) in pending {
+            let id = table.node_for(dir, format!("staged:{key}"));
+            table.nodes.insert(
+                id,
+                Node {
+                    content: Content::Staged(key),
+                    modified: self.state.mounted_at,
+                },
+            );
+            listing.push((name, id));
         }
         table.listings.insert(
             dir,
@@ -1112,6 +1171,23 @@ fn names_to_record(
         .filter(|(id, name)| assigned[id] != *name)
         .map(|(id, _)| (id.clone(), assigned[id].clone()))
         .collect()
+}
+
+/// Whether a version (see [`version_of`]) is the content's MD5.
+pub(crate) fn is_md5(version: &str) -> bool {
+    version.len() == 32
+}
+
+pub(crate) fn hex(hash: Md5) -> String {
+    use std::fmt::Write;
+    hash.finalize().iter().fold(String::new(), |mut hex, byte| {
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+fn md5_of(data: &[u8]) -> String {
+    hex(Md5::new_with_prefix(data))
 }
 
 /// Drive's version of a file's content: its MD5, or else its modification time.

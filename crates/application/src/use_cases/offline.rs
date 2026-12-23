@@ -9,6 +9,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path};
 use std::time::SystemTime;
 
+use md5::{Digest, Md5};
+
 use astradrive_domain::local_name::{assign_names_keeping, local_name};
 use astradrive_domain::{
     Account, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, ItemKind,
@@ -18,7 +20,7 @@ use crate::ports::{
     Authenticator, BlockCache, BlockKey, CredentialStore, DriveIndex, DriveService, PortError,
     SettingsRepository,
 };
-use crate::streaming::{SHARED_DRIVES_NAMES, version_of};
+use crate::streaming::{SHARED_DRIVES_NAMES, hex, is_md5, version_of};
 use crate::{AppError, TokenProvider};
 
 /// Blocks fetched per request when downloading for offline use.
@@ -155,9 +157,10 @@ where
         let mut downloaded = 0;
         for file in files {
             let blocks = file.size.div_ceil(self.block_size);
+            let before = downloaded;
             let mut index = 0;
             while index < blocks {
-                if self.cache.contains(&self.key(file, index)) {
+                if self.has(file, index) {
                     index += 1;
                     continue;
                 }
@@ -165,7 +168,7 @@ where
                 let mut count = 1;
                 while count < BLOCKS_PER_REQUEST
                     && index + count < blocks
-                    && !self.cache.contains(&self.key(file, index + count))
+                    && !self.has(file, index + count)
                 {
                     count += 1;
                 }
@@ -192,6 +195,10 @@ where
                 }
                 downloaded += data.len() as u64;
                 index += count;
+            }
+            let complete = index >= blocks && downloaded > before;
+            if complete && is_md5(&file.version) && !self.is_whole(file) {
+                self.cache.forget(&file.id, &file.version);
             }
         }
         Ok(downloaded)
@@ -238,10 +245,32 @@ where
         }
     }
 
+    fn block_len(&self, file: &OfflineFile, index: u64) -> u64 {
+        (file.size - index * self.block_size).min(self.block_size)
+    }
+
+    fn has(&self, file: &OfflineFile, index: u64) -> bool {
+        self.cache
+            .contains(&self.key(file, index), self.block_len(file, index))
+    }
+
+    /// Whether the blocks downloaded make up the version they are kept as:
+    /// Drive sends what a file is now, which may be newer.
+    fn is_whole(&self, file: &OfflineFile) -> bool {
+        let mut hash = Md5::new();
+        for index in 0..file.size.div_ceil(self.block_size) {
+            match self.cache.get(&self.key(file, index)) {
+                Ok(Some(block)) => hash.update(&block),
+                _ => return false,
+            }
+        }
+        hex(hash) == file.version
+    }
+
     fn cached_bytes(&self, file: &OfflineFile) -> u64 {
         (0..file.size.div_ceil(self.block_size))
-            .filter(|index| self.cache.contains(&self.key(file, *index)))
-            .map(|index| (file.size - index * self.block_size).min(self.block_size))
+            .filter(|index| self.has(file, *index))
+            .map(|index| self.block_len(file, index))
             .sum()
     }
 
@@ -593,7 +622,7 @@ mod tests {
         use crate::streaming::UpdateIndex;
 
         let w = world();
-        UpdateIndex::new(&w.tokens, &w.drive, &w.index)
+        UpdateIndex::new(&w.tokens, &w.drive, &w.index, &Default::default())
             .execute(&w.ana)
             .await
             .unwrap();

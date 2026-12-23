@@ -11,10 +11,14 @@
 //!   saved before the last byte leaves.
 //! - Content leaves this computer's staging area only once Drive reports
 //!   the same MD5.
+//! - What Drive has is looked at again before the last piece of an edit
+//!   leaves, if sending it took long.
 //! - A file uploads once at a time, and so does each Drive file. What
 //!   happens to it meanwhile (deleting, renaming, saving over it) is applied
 //!   when that upload ends.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use astradrive_domain::local_name::{conflict_copy_name, is_ignored};
@@ -22,7 +26,7 @@ use astradrive_domain::{DriveItem, DriveItemId, DriveKind, ItemKind};
 use md5::{Digest, Md5};
 
 use super::{
-    Content, Node, NodeId, Staging, StreamError, StreamState, StreamingDrive, content_of,
+    Content, Node, NodeId, Staging, StreamError, StreamState, StreamingDrive, content_of, hex,
     version_of,
 };
 use crate::AppError;
@@ -61,18 +65,32 @@ pub enum Uploads {
     Large,
 }
 
-type WhenWhole<'a> = Box<dyn Fn(String) -> Result<(), PortError> + Send + 'a>;
+type WhenWhole<'a> = Box<dyn FnOnce(String) -> BoxFuture<'a, Result<(), PortError>> + Send + 'a>;
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Reads a staged file for uploading, and tells its MD5 to `when_whole`
 /// before handing over the last piece.
 struct StagedReader<'a, G> {
     staging: &'a G,
-    key: String,
+    key: &'a str,
     offset: u64,
     len: u64,
     hash: Md5,
     md5: Option<String>,
-    when_whole: WhenWhole<'a>,
+    when_whole: Option<WhenWhole<'a>>,
+}
+
+impl<G: StagingArea> StagedReader<'_, G> {
+    async fn ended(&mut self) -> Result<(), PortError> {
+        if self.offset == self.len
+            && let Some(when_whole) = self.when_whole.take()
+        {
+            let md5 = hex(std::mem::take(&mut self.hash));
+            when_whole(md5.clone()).await?;
+            self.md5 = Some(md5);
+        }
+        Ok(())
+    }
 }
 
 impl<G: StagingArea> FileReader for StagedReader<'_, G> {
@@ -81,25 +99,13 @@ impl<G: StagingArea> FileReader for StagedReader<'_, G> {
         let left = usize::try_from(self.len - self.offset).unwrap_or(usize::MAX);
         let data = self
             .staging
-            .read_at(&self.key, self.offset, buf.len().min(left))?;
+            .read_at(self.key, self.offset, buf.len().min(left))?;
         buf[..data.len()].copy_from_slice(&data);
         self.offset += data.len() as u64;
         self.hash.update(&data);
-        if self.offset == self.len && self.md5.is_none() {
-            let md5 = hex(std::mem::take(&mut self.hash));
-            (self.when_whole)(md5.clone())?;
-            self.md5 = Some(md5);
-        }
+        self.ended().await?;
         Ok(data.len())
     }
-}
-
-fn hex(hash: Md5) -> String {
-    use std::fmt::Write;
-    hash.finalize().iter().fold(String::new(), |mut hex, byte| {
-        let _ = write!(hex, "{byte:02x}");
-        hex
-    })
 }
 
 /// Marks a staged file as uploading until dropped (see `claim_upload`).
@@ -121,7 +127,7 @@ impl Drop for UploadClaim<'_> {
 enum Next {
     Send(StagedFile),
     /// Drive has this very content: an earlier attempt's answer got lost.
-    AlreadyThere(DriveItem),
+    AlreadyThere(StagedFile, DriveItem),
     /// Deleted here meanwhile.
     Gone,
 }
@@ -145,6 +151,9 @@ where
         &self,
         which: Uploads,
     ) -> Vec<(String, Result<UploadOutcome, AppError>)> {
+        if which != Uploads::Large {
+            self.trash_orphans().await;
+        }
         let config = self.state.config;
         let mut ready: Vec<(u64, String, String)> = {
             let table = self.state.table();
@@ -212,7 +221,10 @@ where
     }
 
     pub(super) async fn upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
-        let result = self.try_upload(key).await;
+        let mut result = self.try_upload(key).await;
+        if self.tokens.refused(self.account, &result) {
+            result = self.try_upload(key).await;
+        }
         if let Some(staging) = self.state.table().staged.get_mut(key) {
             staging.failed = matches!(&result, Err(e) if !e.is_unreachable());
             if result.is_err() {
@@ -228,85 +240,125 @@ where
     }
 
     async fn try_upload(&self, key: &str) -> Result<UploadOutcome, AppError> {
-        let Some((file, generation, _claim)) = self.claim_upload(key) else {
-            return Ok(UploadOutcome::default());
+        let nothing = Ok(UploadOutcome::default());
+        let Some((mut file, generation, _claim)) = self.claim_upload(key) else {
+            return nothing;
         };
         if is_ignored(&file.name) {
-            return Ok(UploadOutcome::default());
+            return nothing;
         }
         let token = self.tokens.access_token(self.account).await?;
-        let file = match self.next_step(&token, key, file).await? {
-            Next::Send(file) => file,
-            Next::AlreadyThere(item) => {
-                let len = self.staging.len(key).map_err(AppError::Storage)?;
-                return self.finish_upload(key, generation, &item, len, true);
+        let (file, mut item, len, intact) = loop {
+            match self.next_step(&token, key, file).await? {
+                Next::AlreadyThere(file, item) => {
+                    let len = self.staging.len(key).map_err(AppError::Storage)?;
+                    break (file, item, len, true);
+                }
+                Next::Gone => return nothing,
+                Next::Send(next) => match self.send(&token, key, &next).await {
+                    Ok(Some((item, len, md5))) => {
+                        let intact = match &item.kind {
+                            ItemKind::File { md5: Some(got), .. } => *got == md5,
+                            _ => true,
+                        };
+                        break (next, item, len, intact);
+                    }
+                    // It changed in Drive meanwhile: that settles anew where
+                    // this goes.
+                    Ok(None) => match self.staged_file(key) {
+                        Some(now) => file = now,
+                        None => return nothing,
+                    },
+                    // Deleted, saved over or written to meanwhile, which is
+                    // likely why this failed. If there is anything left to
+                    // upload, it is still pending.
+                    Err(e) => {
+                        let now = self.state.table().staged.get(key).map(|s| s.generation);
+                        let changed = now.is_some_and(|now| now != generation);
+                        if now.is_none() || (changed && !e.is_unreachable()) {
+                            return nothing;
+                        }
+                        return Err(e);
+                    }
+                },
             }
-            Next::Gone => return Ok(UploadOutcome::default()),
         };
-        let (item, len, md5) = match self.send(&token, key, &file).await {
-            Ok(sent) => sent,
-            // Deleted or saved over meanwhile, and its content with it (which
-            // is likely why this failed): nothing is left to upload.
-            Err(_) if self.staged_file(key).is_none() => return Ok(UploadOutcome::default()),
-            Err(e) => return Err(e),
+        // Takes a while for a large file: before looking at what happened to
+        // the staged file while it uploaded.
+        if intact {
+            self.cache_staged(key, &item, len);
+        }
+        let mut place = match &file.target {
+            StagedTarget::New { parent, .. } => Some((parent.clone(), file.name.clone())),
+            StagedTarget::Existing { .. } => None,
         };
-        // What happened to the staged file while it uploaded.
-        let now = self.staged_file(key);
-        match (&file.target, now.as_ref().map(|now| &now.target)) {
-            // Deleted, or saved over an existing file (its content then goes
-            // there, next): what was just created must not stay.
-            (StagedTarget::New { .. }, None | Some(StagedTarget::Existing { .. })) => {
-                self.drive
-                    .trash(&token, &item.id)
+        // Until nothing happens to it between looking and recording.
+        let outcome = loop {
+            let now = self.staged_file(key);
+            match (&file.target, now.as_ref().map(|now| &now.target)) {
+                // Deleted, or saved over an existing file (its content then
+                // goes there, next): what was just created must not stay.
+                (StagedTarget::New { .. }, None | Some(StagedTarget::Existing { .. })) => {
+                    self.state.table().orphans.push(item.id);
+                    self.trash_orphans().await;
+                    return nothing;
+                }
+                // Deleted, which trashed it already; or saved over by a file
+                // whose edit began from the same version, which now continues
+                // from this upload.
+                (StagedTarget::Existing { id, base_version }, None) => {
+                    self.rebase(id, base_version, &item)?;
+                    return nothing;
+                }
+                // Saved over another file: its content goes there, next.
+                (
+                    StagedTarget::Existing { id, .. },
+                    Some(StagedTarget::Existing { id: other, .. }),
+                ) if id != other => return nothing,
+                _ => {}
+            }
+            let Some(now) = now else { return nothing };
+            // Renamed or moved: the file just created follows. If this fails,
+            // the next attempt finds it in Drive and does it then.
+            if let (Some((parent, name)), StagedTarget::New { parent: to, .. }) =
+                (&place, &now.target)
+                && (parent != to || *name != now.name)
+            {
+                item = self
+                    .drive
+                    .move_item(&token, &item.id, parent, to, &now.name)
                     .await
                     .map_err(AppError::Drive)?;
-                return Ok(UploadOutcome::default());
+                place = Some((to.clone(), now.name));
+                continue;
             }
-            // Deleted, which trashed it already; or saved over by a file
-            // whose edit began from the same version, which now continues
-            // from this upload.
-            (StagedTarget::Existing { id, base_version }, None) => {
-                self.rebase(id, base_version, &item)?;
-                return Ok(UploadOutcome::default());
+            if let Some(outcome) = self.finish_upload(key, generation, &item, len, intact, &now)? {
+                break outcome;
             }
-            // Saved over another file: its content goes there, next.
-            (StagedTarget::Existing { id, .. }, Some(StagedTarget::Existing { id: other, .. }))
-                if id != other =>
-            {
-                return Ok(UploadOutcome::default());
-            }
-            _ => {}
-        }
-        let mut item = item;
-        // Renamed or moved: the file just created follows. If this fails, the
-        // next attempt finds it in Drive and does it then.
-        if let (
-            StagedTarget::New { parent, .. },
-            Some(StagedFile {
-                name,
-                target: StagedTarget::New { parent: to, .. },
-                ..
-            }),
-        ) = (&file.target, &now)
-            && (parent != to || file.name != *name)
-        {
-            item = self
-                .drive
-                .move_item(&token, &item.id, parent, to, name)
-                .await
-                .map_err(AppError::Drive)?;
-        }
-        let intact = match &item.kind {
-            ItemKind::File { md5: Some(got), .. } => *got == md5,
-            _ => true,
         };
-        let outcome = self.finish_upload(key, generation, &item, len, intact)?;
         if !intact {
             return Err(AppError::Drive(PortError::new(
                 "Drive received something else than was sent",
             )));
         }
         Ok(outcome)
+    }
+
+    /// Trashes what reached Drive though it was deleted here meanwhile.
+    async fn trash_orphans(&self) {
+        let orphans = self.state.table().orphans.clone();
+        if orphans.is_empty() {
+            return;
+        }
+        let Ok(token) = self.tokens.access_token(self.account).await else {
+            return;
+        };
+        for id in orphans {
+            let trashed = self.drive.trash(&token, &id).await;
+            if !matches!(trashed, Err(e) if e.is_unreachable() || e.is_unauthorized()) {
+                self.state.table().orphans.retain(|o| *o != id);
+            }
+        }
     }
 
     /// Takes a staged file with changes not in Drive for uploading, unless
@@ -351,7 +403,7 @@ where
                             let version = version_of(&current);
                             let ours = file.sent.as_ref() == Some(&version);
                             if ours && self.staged_md5(key)? == version {
-                                return Ok(Next::AlreadyThere(current));
+                                return Ok(Next::AlreadyThere(file, current));
                             }
                             if (ours || version == base_version)
                                 && current.capabilities.edit
@@ -532,13 +584,16 @@ where
     }
 
     /// Sends a staged file's content where it goes. Returns the file in
-    /// Drive, and the size and MD5 of what was sent.
+    /// Drive, and the size and MD5 of what was sent; `None` if the file
+    /// changed in Drive meanwhile, and was not replaced.
     async fn send(
         &self,
         token: &AccessToken,
         key: &str,
         file: &StagedFile,
-    ) -> Result<(DriveItem, u64, String), AppError> {
+    ) -> Result<Option<(DriveItem, u64, String)>, AppError> {
+        let started = Instant::now();
+        let clash = AtomicBool::new(false);
         let len = self.staging.len(key).map_err(AppError::Storage)?;
         let target = match &file.target {
             StagedTarget::Existing { id, .. } => UploadTarget::Existing(id),
@@ -554,26 +609,45 @@ where
         };
         let mut reader = StagedReader {
             staging: self.staging,
-            key: key.to_owned(),
+            key,
             offset: 0,
             len,
             hash: Md5::new(),
             md5: None,
-            when_whole: Box::new(|md5| {
-                self.record(key, true, |f| f.sent = Some(md5))
-                    .map(|_| ())
-                    .map_err(PortError::new)
-            }),
+            when_whole: Some(Box::new(|md5| {
+                Box::pin(async {
+                    if let StagedTarget::Existing { id, base_version } = &file.target
+                        && started.elapsed() >= self.state.config.recheck_after
+                    {
+                        let (now, trashed) = self.drive.item_and_trashed(token, id).await?;
+                        if trashed || version_of(&now) != *base_version {
+                            clash.store(true, Ordering::Relaxed);
+                            return Err(PortError::new("changed in Drive meanwhile"));
+                        }
+                    }
+                    self.record(key, true, |f| f.sent = Some(md5))
+                        .map(|_| ())
+                        .map_err(PortError::new)
+                })
+            })),
         };
-        let item = self
+        if len == 0 {
+            // Nobody reads an empty file.
+            reader.ended().await.map_err(AppError::Drive)?;
+        }
+        let sent = self
             .drive
             .upload(token, target, len, file.modified, &mut reader)
-            .await
-            .map_err(AppError::Drive)?;
+            .await;
+        if clash.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let item = sent.map_err(AppError::Drive)?;
         let md5 = reader
             .md5
+            .take()
             .ok_or_else(|| AppError::Drive(PortError::new("upload ended early")))?;
-        Ok((item, len, md5))
+        Ok(Some((item, len, md5)))
     }
 
     fn staged_md5(&self, key: &str) -> Result<String, AppError> {
@@ -619,7 +693,9 @@ where
         .map(|_| ())
     }
 
-    /// Records an upload. If not `intact`, it is sent once more.
+    /// Records an upload. If not `intact`, it is sent once more. `None`, and
+    /// nothing done, if what is staged is not named or going where `seen` says
+    /// any more.
     fn finish_upload(
         &self,
         key: &str,
@@ -627,16 +703,17 @@ where
         item: &DriveItem,
         len: u64,
         intact: bool,
-    ) -> Result<UploadOutcome, AppError> {
-        if intact {
-            self.cache_staged(key, item, len);
-        }
+        seen: &StagedFile,
+    ) -> Result<Option<UploadOutcome>, AppError> {
         let _details = self.state.details();
         let mut table = self.state.table();
         let open = table.is_open(key);
         let Some(staging) = table.staged.get_mut(key) else {
-            return Ok(UploadOutcome::default()); // Deleted meanwhile.
+            return Ok(None);
         };
+        if staging.file.name != seen.name || staging.file.target != seen.target {
+            return Ok(None);
+        }
         let changed = staging.generation != generation || !intact;
         let outcome = std::mem::take(&mut staging.outcome);
         if intact {
@@ -666,7 +743,7 @@ where
                 self.staging.settle(key)
             }
             .map_err(AppError::Storage)?;
-            return Ok(outcome);
+            return Ok(Some(outcome));
         }
         table.retargeted(key, &before);
         let nodes: Vec<NodeId> = table.nodes_of_staged(key);
@@ -688,7 +765,7 @@ where
         }
         drop(table);
         self.staging.remove(key).map_err(AppError::Storage)?;
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     /// Puts uploaded content in the block cache, so reading it back does not
@@ -716,9 +793,9 @@ where
                 break;
             }
         }
-        // Written to meanwhile: this is not what was uploaded.
+        // Written to or deleted meanwhile: this is not what was uploaded.
         let has_md5 = matches!(&item.kind, ItemKind::File { md5: Some(_), .. });
-        if cached && has_md5 && hex(hash) != version {
+        if !cached || (has_md5 && hex(hash) != version) {
             self.cache.forget(&item.id, &version);
         }
     }

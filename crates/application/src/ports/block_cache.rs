@@ -19,8 +19,9 @@ pub trait BlockCache: Sync {
 
     fn put(&self, key: &BlockKey, data: &[u8]) -> Result<(), PortError>;
 
-    /// Whether the block is cached, without reading it.
-    fn contains(&self, key: &BlockKey) -> bool;
+    /// Whether the block is cached with all its `len` bytes, without reading
+    /// it. One cut off by a power cut is not.
+    fn contains(&self, key: &BlockKey, len: u64) -> bool;
 
     /// Files (at these versions) made available offline: their blocks are
     /// never evicted, and do not count toward the cache limit. Replaces the

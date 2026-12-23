@@ -18,14 +18,16 @@ use std::time::SystemTime;
 
 use astradrive_domain::local_name::drive_name;
 use astradrive_domain::{DriveItemId, ItemKind};
+use md5::{Digest, Md5};
 
 use super::{
     Content, Entry, Node, NodeAttr, NodeId, NodeKind, Staging, StreamError, StreamingDrive, Table,
+    hex, is_md5,
 };
 use crate::AppError;
 use crate::ports::{
-    Authenticator, BlockCache, CredentialStore, DriveService, SettingsRepository, StagedFile,
-    StagedTarget, StagingArea,
+    Authenticator, BlockCache, CredentialStore, DriveService, PortError, SettingsRepository,
+    StagedFile, StagedTarget, StagingArea,
 };
 
 impl<A, C, D, K, S, G> StreamingDrive<'_, A, C, D, K, S, G>
@@ -108,7 +110,10 @@ where
             (key, dirty)
         };
         if dirty {
-            // Saving the details makes the content survive a power cut first.
+            // Saving the details waits for the content to be on disk. That
+            // takes long for a large file, so it is done before holding up
+            // other files' details.
+            self.staging.sync(&key).map_err(AppError::Storage)?;
             self.record(&key, true, |file| file.complete = true)?;
         } else {
             self.staging.remove(&key).map_err(AppError::Storage)?;
@@ -191,7 +196,13 @@ where
                 let key = self.new_key();
                 self.staging.prepare(&key).map_err(AppError::Storage)?;
                 let len = if truncate { 0 } else { size };
-                if let Err(e) = self.copy_to_staging(&key, &id, &version, len).await {
+                let mut copied = self.copy_to_staging(&key, &id, &version, len).await;
+                if matches!(&copied, Err(AppError::Drive(e)) if !e.is_unreachable()) {
+                    // Damaged on disk, or changed in Drive while read: from
+                    // Drive this time.
+                    copied = self.copy_to_staging(&key, &id, &version, len).await;
+                }
+                if let Err(e) = copied {
                     let _ = self.staging.remove(&key);
                     return Err(e.into());
                 }
@@ -247,6 +258,7 @@ where
         let ahead = self.state.config.readahead_blocks.max(1);
         let piece = self.state.config.block_size * ahead;
         let mut offset = 0;
+        let mut hash = Md5::new();
         while offset < len {
             let end = (offset + piece).min(len);
             let data = self
@@ -255,7 +267,15 @@ where
             self.staging
                 .write_at(key, offset, &data)
                 .map_err(AppError::Storage)?;
+            hash.update(&data);
             offset = end;
+        }
+        // What is edited is what gets uploaded: it must be one version, whole.
+        if len > 0 && is_md5(version) && hex(hash) != version {
+            self.cache.forget(id, version);
+            return Err(AppError::Drive(PortError::new(
+                "the copy on this computer is not what is in Drive",
+            )));
         }
         Ok(())
     }
@@ -508,9 +528,10 @@ where
                     (StagedTarget::Existing { id, base_version }, None)
                 }
                 Some(Content::Staged(other)) => (
+                    // With its own id: it may have reached Drive already.
                     StagedTarget::New {
                         parent: new_parent,
-                        id: None,
+                        id,
                     },
                     Some(other),
                 ),
@@ -607,6 +628,7 @@ where
         target: StagedTarget,
     ) -> Result<(), StreamError> {
         let existing = matches!(target, StagedTarget::Existing { .. });
+        let before = self.staged_file(key);
         let recorded = self.record(key, true, |file| {
             file.name = name.to_owned();
             file.target = target;
@@ -618,6 +640,9 @@ where
         })?;
         let file = recorded.ok_or(StreamError::NotFound)?;
         let mut table = self.state.table();
+        if existing {
+            table.orphans.extend(before.and_then(maybe_in_drive));
+        }
         let child = match &file.target {
             StagedTarget::Existing { id, .. } => id.to_string(),
             StagedTarget::New { .. } => format!("staged:{key}"),
@@ -743,11 +768,13 @@ where
         let _details = self.state.details();
         {
             let mut table = self.state.table();
-            if let Some(staging) = table.staged.remove(key)
-                && let StagedTarget::Existing { id, .. } = staging.file.target
-                && table.staged_by_drive.get(&id).is_some_and(|k| k == key)
-            {
-                table.staged_by_drive.remove(&id);
+            if let Some(staging) = table.staged.remove(key) {
+                if let StagedTarget::Existing { id, .. } = &staging.file.target
+                    && table.staged_by_drive.get(id).is_some_and(|k| k == key)
+                {
+                    table.staged_by_drive.remove(id);
+                }
+                table.orphans.extend(maybe_in_drive(staging.file));
             }
         }
         self.staging.remove(key).map_err(AppError::Storage)?;
@@ -776,6 +803,14 @@ where
         let n = table.next;
         table.next += 1;
         format!("{mounted:x}-{n}")
+    }
+}
+
+/// The id a new file has in Drive, if it was sent but no answer came.
+fn maybe_in_drive(file: StagedFile) -> Option<DriveItemId> {
+    match file.target {
+        StagedTarget::New { id, .. } if file.sent.is_some() => id,
+        _ => None,
     }
 }
 

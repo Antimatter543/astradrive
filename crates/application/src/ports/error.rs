@@ -15,6 +15,7 @@ enum Kind {
     Unreachable,
     SignInExpired,
     NotFound,
+    Unauthorized,
     Other,
 }
 
@@ -38,6 +39,15 @@ impl PortError {
     /// The item asked about does not exist, or not for this account.
     pub fn not_found(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::of(Kind::NotFound, source)
+    }
+
+    /// The access token is not accepted (any more): a new one may be.
+    pub fn unauthorized(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::of(Kind::Unauthorized, source)
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        self.kind == Kind::Unauthorized
     }
 
     pub fn is_unreachable(&self) -> bool {

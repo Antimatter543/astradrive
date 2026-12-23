@@ -142,11 +142,14 @@ where
 
     pub(super) fn is_cached(&self, id: &DriveItemId, version: &str, size: u64) -> bool {
         (0..size.div_ceil(self.state.config.block_size)).all(|index| {
-            self.cache.contains(&BlockKey {
+            let block = BlockKey {
                 file: id.clone(),
                 version: version.to_owned(),
                 index,
-            })
+            };
+            let block_size = self.state.config.block_size;
+            self.cache
+                .contains(&block, (size - index * block_size).min(block_size))
         })
     }
 

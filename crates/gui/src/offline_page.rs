@@ -185,7 +185,7 @@ impl OfflinePage {
             };
         }
         match self.ctx.services.local.get_settings().execute() {
-            Ok(settings) => self.add(self.dir.join(settings.my_drive_folder)),
+            Ok(settings) => self.add(self.dir.join(settings.my_drive_folder), true),
             Err(e) => {
                 self.ctx.toast(&self.ctx.i18n.app_error(&e));
                 self.load();
@@ -252,11 +252,12 @@ impl OfflinePage {
                 return;
             };
             let Some(path) = file.path() else { return };
-            state.add(path);
+            state.add(path, false);
         });
     }
 
-    fn add(self: &Rc<Self>, path: PathBuf) {
+    /// `whole`: the path is My Drive itself.
+    fn add(self: &Rc<Self>, path: PathBuf, whole: bool) {
         let Ok(relative) = path.strip_prefix(&self.dir).map(PathBuf::from) else {
             let message = self.ctx.i18n.tr_args(
                 "cli-offline-outside",
@@ -276,12 +277,14 @@ impl OfflinePage {
                     .await
                     .map_err(|e| i18n.app_error(&e))?;
                 wake_host().await;
-                Ok::<_, String>(item.name)
+                Ok::<_, String>((item.name, whole))
             },
             move |result| {
                 let Some(state) = weak.upgrade() else { return };
                 match result {
-                    Ok(name) => {
+                    // The switch shows it already.
+                    Ok((_, true)) => state.downloading.set(true),
+                    Ok((name, false)) => {
                         state.downloading.set(true);
                         state.ctx.toast(
                             &state

@@ -28,6 +28,8 @@ pub struct DiskBlockCache {
     /// Bytes of pinned blocks, as of the last eviction scan. They do not
     /// count toward the limit.
     pinned_bytes: AtomicU64,
+    /// Blocks written, to name temporary files.
+    written: AtomicU64,
 }
 
 /// File ids and versions become path components: keep only safe characters.
@@ -83,6 +85,7 @@ impl DiskBlockCache {
             evicting: Mutex::new(()),
             pinned: Mutex::default(),
             pinned_bytes: AtomicU64::new(0),
+            written: AtomicU64::new(0),
         })
     }
 
@@ -179,9 +182,14 @@ impl BlockCache for DiskBlockCache {
         fs::create_dir_all(dir).map_err(|e| error(dir, e))?;
         let previous = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         // Written aside, then renamed: a crash never leaves a cut-off block.
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, data).map_err(|e| error(&tmp, e))?;
-        fs::rename(&tmp, &path).map_err(|e| error(&path, e))?;
+        // Under a name of its own: two requests may store the same block.
+        let n = self.written.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        let stored = fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, &path));
+        if let Err(e) = stored {
+            let _ = fs::remove_file(&tmp);
+            return Err(error(&path, e));
+        }
         self.used
             .fetch_sub(previous.min(self.used()), Ordering::Relaxed);
         self.used.fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -224,8 +232,8 @@ impl BlockCache for DiskBlockCache {
         Ok(freed)
     }
 
-    fn contains(&self, key: &BlockKey) -> bool {
-        self.path(key).is_file()
+    fn contains(&self, key: &BlockKey, len: u64) -> bool {
+        fs::metadata(self.path(key)).is_ok_and(|m| m.is_file() && m.len() == len)
     }
 
     fn forget(&self, file: &DriveItemId, version: &str) {
@@ -257,6 +265,33 @@ mod tests {
     use astradrive_domain::DriveItemId;
 
     use super::*;
+
+    fn has(cache: &DiskBlockCache, key: &BlockKey) -> bool {
+        cache.path(key).is_file()
+    }
+
+    #[test]
+    fn a_cut_off_block_is_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskBlockCache::open(dir.path(), 1 << 20).unwrap();
+        cache.put(&key("a", 0), b"whole").unwrap();
+        assert!(cache.contains(&key("a", 0), 5));
+        fs::write(cache.path(&key("a", 0)), b"").unwrap();
+        assert!(!cache.contains(&key("a", 0), 5));
+    }
+
+    #[test]
+    fn two_requests_may_store_the_same_block_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskBlockCache::open(dir.path(), 1 << 20).unwrap();
+        let store = || (0..200).all(|i| cache.put(&key("a", i), b"block").is_ok());
+        std::thread::scope(|s| {
+            let workers = [s.spawn(store), s.spawn(store)];
+            assert!(workers.into_iter().all(|w| w.join().unwrap()));
+        });
+        let left = blocks(dir.path());
+        assert!(left.iter().all(|(_, _, p)| p.extension().is_none()));
+    }
 
     fn key(file: &str, index: u64) -> BlockKey {
         BlockKey {
@@ -315,15 +350,15 @@ mod tests {
         // 80 pinned + 90 more is past the limit only if pinned counted.
         cache.put(&key("a", 0), &[0; 45]).unwrap();
         cache.put(&key("b", 0), &[0; 45]).unwrap();
-        assert!(cache.contains(&key("a", 0)) && cache.contains(&key("b", 0)));
+        assert!(has(&cache, &key("a", 0)) && has(&cache, &key("b", 0)));
 
         cache.put(&key("c", 0), &[0; 45]).unwrap();
-        assert!(cache.contains(&key("offline", 0)), "pinned blocks stay");
-        assert!(!cache.contains(&key("a", 0)), "oldest unpinned block goes");
+        assert!(has(&cache, &key("offline", 0)), "pinned blocks stay");
+        assert!(!has(&cache, &key("a", 0)), "oldest unpinned block goes");
 
         // Unpinned, it is an ordinary (old) block again.
         cache.pin(&[]);
-        assert!(!cache.contains(&key("offline", 0)));
+        assert!(!has(&cache, &key("offline", 0)));
     }
 
     #[test]
@@ -339,7 +374,7 @@ mod tests {
         let restarted = DiskBlockCache::open(dir.path(), 100).unwrap();
         restarted.put(&key("browsed", 0), &[0; 1]).unwrap();
 
-        assert!((0..10).all(|i| restarted.contains(&key("offline", i))));
+        assert!((0..10).all(|i| has(&restarted, &key("offline", i))));
     }
 
     #[test]
@@ -351,8 +386,8 @@ mod tests {
 
         cache.forget(&DriveItemId::new("a"), "md5");
 
-        assert!(!cache.contains(&key("a", 0)));
-        assert!(cache.contains(&key("b", 0)));
+        assert!(!has(&cache, &key("a", 0)));
+        assert!(has(&cache, &key("b", 0)));
         assert_eq!(cache.used(), 40);
     }
 
@@ -371,7 +406,7 @@ mod tests {
 
         assert_eq!(freed, 50);
         assert_eq!(cache.usage(), 10);
-        assert!(cache.contains(&key("keep", 0)));
+        assert!(has(&cache, &key("keep", 0)));
 
         cache.put(&key("x", 0), &[0; 40]).unwrap();
         cache.pin(&[]);

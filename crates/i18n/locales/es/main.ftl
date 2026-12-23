@@ -41,7 +41,8 @@ status-uploading = { $count ->
 status-problem = Problema con { $email }: { $message }
 
 status-attention = Requiere tu atención
-status-downloading = Descargando para usar sin conexión · faltan { $size }
+status-downloading = Descargando archivos sin conexión
+status-left = faltan { $size }
 status-download-failed = { $count ->
     [one] No se pudo descargar 1 archivo para usarlo sin conexión
    *[other] No se pudieron descargar { $count } archivos para usarlos sin conexión

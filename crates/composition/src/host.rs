@@ -1,7 +1,7 @@
 //! The long-running service: keeps every account's Drive mounted. Shared by
 //! the tray app and `astradrive daemon`, controllable in-process and over D-Bus.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,9 +25,9 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 const MOUNT_RETRY: Duration = Duration::from_secs(5);
 
-/// Offline files downloaded at the same time: most are small, and waiting
-/// for each answer is what takes long.
-const DOWNLOADS: usize = 6;
+/// Offline files downloaded at the same time. Google takes over a second to
+/// answer, however small the file, but answers this many at once as fast as one.
+const DOWNLOADS: usize = 16;
 
 #[derive(Debug)]
 enum Command {
@@ -186,7 +186,7 @@ async fn run(
         // A mount that failed (e.g. right after a crash) is tried again soon.
         let interval = Duration::from_secs(interval);
         let next = Instant::now()
-            + if mounts.unmounted.is_empty() {
+            + if mounts.unmounted.is_empty() && mounts.unmounting.is_empty() {
                 interval
             } else {
                 interval.min(MOUNT_RETRY)
@@ -218,18 +218,39 @@ async fn run(
     }
 }
 
+type OfflineItems = BTreeMap<AccountId, BTreeSet<DriveItemId>>;
+
 type Pins = Arc<Mutex<HashMap<AccountId, Vec<(DriveItemId, String)>>>>;
 
 /// How keeping things offline is going.
 #[derive(Default)]
 struct Downloads {
     bytes_left: AtomicU64,
-    /// Files that could not be downloaded in the last run, per account email.
-    failed: Mutex<HashMap<String, u64>>,
+    /// What keeps an account's files from being downloaded, per email.
+    problems: Mutex<HashMap<String, String>>,
 }
 
-/// Downloads `files`, several at a time. One that fails does not hold up the
-/// others, except when nothing else could work either.
+impl Downloads {
+    fn done(&self, bytes: u64) {
+        let left = |left: u64| Some(left.saturating_sub(bytes));
+        let _ = self
+            .bytes_left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, left);
+    }
+
+    fn set_problem(&self, email: String, problem: Option<String>) {
+        if let Ok(mut problems) = self.problems.lock() {
+            match problem {
+                Some(problem) => problems.insert(email, problem),
+                None => problems.remove(&email),
+            };
+        }
+    }
+}
+
+/// Downloads `files`, several at a time, and returns how many could not be.
+/// One that fails does not hold up the others, except when they would fail
+/// alike (no connection, a full disk).
 async fn download_all(
     services: &Arc<Services>,
     cache: &Arc<DiskBlockCache>,
@@ -255,14 +276,21 @@ async fn download_all(
                     Err(AppError::Drive(e)) if !e.is_unreachable() => failed += 1,
                     Err(e) => return Err(e),
                 }
-                downloads.bytes_left.fetch_sub(bytes, Ordering::Relaxed);
+                downloads.done(bytes);
             }
         });
     }
     let mut failed = 0;
-    // Returning early drops the set, which stops the other workers.
     while let Some(worker) = workers.join_next().await {
-        failed += worker.unwrap_or(Ok(0))?;
+        match worker {
+            Ok(Ok(count)) => failed += count,
+            Ok(Err(e)) => {
+                workers.shutdown().await;
+                return Err(e);
+            }
+            // It panicked, on one file.
+            Err(_) => failed += 1,
+        }
     }
     Ok(failed)
 }
@@ -271,9 +299,12 @@ async fn download_all(
 #[derive(Default)]
 struct Mounts {
     mounted: HashMap<AccountId, (PathBuf, crate::stream::StreamMount)>,
+    unmounting: HashMap<AccountId, tokio::task::JoinHandle<()>>,
     cache: Option<Arc<DiskBlockCache>>,
     /// Keeps offline items downloaded; one run at a time.
     offline: Option<tokio::task::JoinHandle<()>>,
+    /// What that run keeps offline.
+    wanted: OfflineItems,
     /// The files each account keeps offline, as last known.
     pins: Pins,
     downloads: Arc<Downloads>,
@@ -310,11 +341,8 @@ impl Mounts {
                 .failed
                 .into_iter()
                 .map(|name| i18n.tr_args("notify-upload-failed-title", [("name", name.into())]));
-            let undownloaded = self.downloads.failed.lock().ok();
-            let undownloaded = undownloaded
-                .and_then(|failed| failed.get(&email).copied())
-                .filter(|count| *count > 0)
-                .map(|count| i18n.tr_args("status-download-failed", [("count", count.into())]));
+            let undownloaded = self.downloads.problems.lock().ok();
+            let undownloaded = undownloaded.and_then(|problems| problems.get(&email).cloned());
             let problems = health.problem.into_iter().chain(failed).chain(undownloaded);
             status.errors.extend(problems.map(|p| (email.clone(), p)));
         }
@@ -334,16 +362,19 @@ impl Mounts {
         &mut self,
         services: &Arc<Services>,
         accounts: Vec<Account>,
+        wanted: &OfflineItems,
         reporter: &Arc<Reporter>,
         i18n: &Localizer,
     ) {
-        if self
-            .offline
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            return;
+        if let Some(task) = self.offline.as_ref().filter(|task| !task.is_finished()) {
+            if self.wanted == *wanted {
+                return;
+            }
+            // Something else is to be kept offline now: not only once all of
+            // the rest is downloaded.
+            task.abort();
         }
+        self.wanted.clone_from(wanted);
         let Some(cache) = self.cache.clone() else {
             return;
         };
@@ -394,12 +425,19 @@ impl Mounts {
             for (account, files) in wanted {
                 let email = account.email.to_string();
                 match download_all(&services, &cache, &account, files, &downloads).await {
+                    Ok(0) => downloads.set_problem(email, None),
                     Ok(failed) => {
-                        if let Ok(mut all) = downloads.failed.lock() {
-                            all.insert(email, failed);
-                        }
+                        let count = [("count", failed.into())];
+                        let problem = i18n.tr_args("status-download-failed", count);
+                        downloads.set_problem(email, Some(problem));
                     }
-                    Err(e) => (reporter.log)(format!("{email}: {}", i18n.app_error(&e))),
+                    Err(e) => {
+                        let problem = i18n.app_error(&e);
+                        (reporter.log)(format!("{email}: {problem}"));
+                        // Without a connection there is nothing to tell: what
+                        // is left to download stays so until the next round.
+                        downloads.set_problem(email, (!e.is_unreachable()).then_some(problem));
+                    }
                 }
                 // Their folders too, so they can be browsed without internet.
                 if let Some(preloader) = preloaders.get(&account.id) {
@@ -410,7 +448,6 @@ impl Mounts {
                     preloader.preload(&ids).await;
                 }
             }
-            downloads.bytes_left.store(0, Ordering::Relaxed);
         }));
     }
 
@@ -452,18 +489,20 @@ impl Mounts {
         let stale: Vec<AccountId> = self
             .mounted
             .iter()
-            .filter(|(id, (dir, _))| {
-                wanted
-                    .get(*id)
-                    .is_none_or(|(_, wanted_dir)| wanted_dir != dir)
+            .filter(|(id, (dir, mount))| match wanted.get(*id) {
+                // Not while a program writes a file there: it would lose it.
+                Some((_, wanted_dir)) => wanted_dir != dir && !mount.writing(),
+                None => true,
             })
             .map(|(id, _)| id.clone())
             .collect();
         for id in stale {
             if let Some(mount) = self.mounted.remove(&id) {
-                tokio::task::spawn_blocking(move || drop(mount));
+                let task = tokio::task::spawn_blocking(move || drop(mount));
+                self.unmounting.insert(id, task);
             }
         }
+        self.unmounting.retain(|_, task| !task.is_finished());
         // Changed in Preferences or from the CLI.
         if let Some(cache) = &self.cache
             && cache.limit() != settings.cache_limit
@@ -475,7 +514,8 @@ impl Mounts {
         let streamed: Vec<Account> = wanted.values().map(|(a, _)| (*a).clone()).collect();
         let mut unmounted = Vec::new();
         for (id, (account, dir)) in wanted {
-            if self.mounted.contains_key(&id) {
+            // Two mounts at once would both upload what waits.
+            if self.mounted.contains_key(&id) || self.unmounting.contains_key(&id) {
                 continue;
             }
             // Logged too (`daemon` shows no notifications), once per problem:
@@ -530,7 +570,7 @@ impl Mounts {
         }
         self.unmounted = unmounted;
         if !streamed.is_empty() {
-            self.refresh_offline(services, streamed, reporter, i18n);
+            self.refresh_offline(services, streamed, &settings.offline, reporter, i18n);
         }
     }
 }
@@ -628,25 +668,29 @@ impl Reporter {
 pub struct Summary {
     pub title: String,
     pub problems: Vec<String>,
-    /// How long ago changes were last looked for, if that says something.
-    pub checked: Option<String>,
+    /// More about it: what is left to download, or how long ago changes were
+    /// last looked for.
+    pub detail: Option<String>,
 }
 
 pub fn summary(i18n: &Localizer, status: &HostStatus) -> Summary {
     let count = |id| i18n.tr_args(id, [("count", FluentValue::from(status.waiting))]);
-    let size = || i18n.bytes(status.downloading);
-    let mut checked = None;
+    let mut detail = None;
     let title = match status.state.as_str() {
         STATE_OFFLINE if status.waiting > 0 => count("status-offline-waiting"),
         STATE_OFFLINE => i18n.tr("status-offline"),
         STATE_SYNCING if status.waiting > 0 => count("status-uploading"),
-        STATE_SYNCING => i18n.tr_args("status-downloading", [("size", size().into())]),
+        STATE_SYNCING => {
+            let size = i18n.bytes(status.downloading);
+            detail = Some(i18n.tr_args("status-left", [("size", size.into())]));
+            i18n.tr("status-downloading")
+        }
         _ if status.last_check == 0 && status.errors.is_empty() => i18n.tr("status-starting"),
         _ => {
             if status.last_check > 0 {
                 let minutes = (unix_time(SystemTime::now()) - status.last_check).max(0) / 60;
                 let minutes = [("minutes", FluentValue::from(minutes))];
-                checked = Some(i18n.tr_args("status-checked-ago", minutes));
+                detail = Some(i18n.tr_args("status-checked-ago", minutes));
             }
             i18n.tr(if status.errors.is_empty() {
                 "status-up-to-date"
@@ -665,7 +709,7 @@ pub fn summary(i18n: &Localizer, status: &HostStatus) -> Summary {
     Summary {
         title,
         problems: problems.collect(),
-        checked,
+        detail,
     }
 }
 
@@ -673,8 +717,8 @@ pub fn summary(i18n: &Localizer, status: &HostStatus) -> Summary {
 /// problem.
 pub fn describe(i18n: &Localizer, status: &HostStatus) -> String {
     let summary = summary(i18n, status);
-    let line = match summary.checked {
-        Some(checked) => format!("{} · {checked}", summary.title),
+    let line = match summary.detail {
+        Some(detail) => format!("{} · {detail}", summary.title),
         None => summary.title,
     };
     match summary.problems.first() {
@@ -722,6 +766,13 @@ mod tests {
         };
         assert!(status(STATE_IDLE, 0, &[]).starts_with("Up to date"));
         assert!(status(STATE_SYNCING, 2, &[]).starts_with("Uploading 2 files"));
+        let downloading = HostStatus {
+            state: STATE_SYNCING.into(),
+            downloading: 3 << 20,
+            ..HostStatus::default()
+        };
+        let downloading = describe(&i18n, &downloading);
+        assert_eq!(downloading, "Downloading offline files · 3 MB left");
         let offline = status(STATE_OFFLINE, 1, &[]);
         assert!(offline.contains("1 file will be uploaded"), "{offline}");
         let failing = status(STATE_IDLE, 0, &["sign in again"]);

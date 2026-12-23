@@ -259,6 +259,8 @@ async fn check_status(
         PortError::unreachable(message)
     } else if status == StatusCode::NOT_FOUND {
         PortError::not_found(message)
+    } else if status == StatusCode::UNAUTHORIZED {
+        PortError::unauthorized(message)
     } else {
         PortError::new(message)
     })
@@ -749,7 +751,7 @@ impl DriveService for GoogleDrive {
             .await
             .map_err(PortError::new)?;
         if ranged {
-            return Ok(bytes.to_vec());
+            return Ok(bytes.into());
         }
         // The whole file came back: cut out the range.
         let start = usize::try_from(offset)

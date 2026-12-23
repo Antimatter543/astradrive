@@ -30,12 +30,17 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **One host per session.** Owning the D-Bus name `io.github.antimatter543.AstraDrive.Sync` means "I run in the background": normally the app, or `astradrive daemon`. Everything else asks it over D-Bus. It must unmount before exiting (`SyncHost::shutdown`), or the folder is left dead ("not connected", errno 107); `clear_stale_mount` repairs that after a crash.
 
-**Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name.
+**Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name. Drive's downloads do not say which version they are: whole files are compared with their MD5, and parts of larger ones ask for the version now and then. What was copied to be edited is always compared.
+
+**The index** (`streaming/index.rs`) is updated from Drive's change feed, whose answers may be older than what this computer did meanwhile. `LocalChanges` keeps those from being undone.
 
 **Writing** (`streaming/write.rs`, `streaming/upload.rs`). Every write goes to staging first; closing the file marks it complete, and only complete files upload by themselves. New files wait for `new_file_quiet`, because programs save through temporary files renamed over the original. `next_step` looks at Drive before each upload. Things about Drive that are easy to get wrong:
 - Uploading into a trashed folder *succeeds*, and the file is unreachable. `usable_folder` checks the whole path first.
 - An upload whose answer was lost may have worked. New files carry an ID reserved beforehand, and edits remember the MD5 sent, so a retry never duplicates or conflicts with itself.
 - Resumable uploads continue from the `Range` Drive reports, in multiples of 256 KiB.
+- Drive cannot replace a file only if it is unchanged. `StagedReader` looks once more before the last piece leaves when sending took longer than `recheck_after`.
+- Anything can happen to a file while it uploads (rename, delete, save over, another write). `try_upload` compares before and after, and `finish_upload` records nothing if it no longer matches. Tests for all of it: `streaming/tests/races.rs`.
+- A file deleted here before Drive's answer came may exist in Drive all the same: `Table::orphans` hides and trashes it.
 
 **Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time.
 

@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use astradrive_adapter_dbus::{HostStatus, STATE_OFFLINE, STATE_SYNCING};
@@ -14,6 +15,9 @@ use gtk::{gio, glib};
 
 use crate::ctx::{Ctx, keep_alive, navigation_page, open_cache, spawn, wake_host};
 use crate::{offline_page, preferences, trash_page};
+
+/// How often, at most, the cards' offline line is brought up to date.
+const OFFLINE_REFRESH: Duration = Duration::from_secs(5);
 
 struct HomePage {
     ctx: Rc<Ctx>,
@@ -122,6 +126,13 @@ pub fn build(ctx: &Rc<Ctx>) -> adw::NavigationPage {
             page.refresh();
         }
     });
+    // The window was hidden: nothing was kept up to date.
+    let weak = Rc::downgrade(&page);
+    page.stack.connect_map(move |_| {
+        if let Some(page) = weak.upgrade() {
+            page.refresh();
+        }
+    });
     page.refresh();
     page.follow_status();
     keep_alive(&root, page);
@@ -223,7 +234,7 @@ impl StatusHeader {
         let summary = host::summary(i18n, status);
         self.title.set_label(&summary.title);
         let mut lines: Vec<String> = summary.problems;
-        lines.extend(summary.checked.map(|line| capitalized(&line)));
+        lines.extend(summary.detail.map(|line| capitalized(&line)));
         self.detail.set_label(&lines.join("\n"));
         self.detail.set_visible(!lines.is_empty());
     }
@@ -247,13 +258,18 @@ impl HomePage {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut downloading = 0;
+            let mut loaded = Instant::now();
             loop {
                 let current = status.borrow_and_update().clone();
                 {
                     let Some(page) = weak.upgrade() else { return };
                     page.status.show(&page.ctx.i18n, &current);
-                    // What is offline changed: a download started or ended.
-                    if (downloading == 0) != (current.downloading == 0) {
+                    // Offline items change from Dolphin and the terminal too,
+                    // so this does not wait for a download to be reported.
+                    // Counting looks at every offline file: only when seen.
+                    let turned = (downloading == 0) != (current.downloading == 0);
+                    if page.stack.is_mapped() && (turned || loaded.elapsed() > OFFLINE_REFRESH) {
+                        loaded = Instant::now();
                         for card in page.cards.borrow().iter() {
                             page.load_offline(card);
                         }

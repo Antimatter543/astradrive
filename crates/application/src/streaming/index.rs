@@ -3,6 +3,7 @@
 //! Drive, also offline and right after a restart.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use astradrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
@@ -28,12 +29,24 @@ pub struct IndexUpdate {
     pub drives_changed: bool,
 }
 
+/// What this computer changed in Drive since the last index update began.
+/// An answer Drive was giving meanwhile may be older than that.
+#[derive(Default)]
+pub struct LocalChanges(Mutex<HashMap<DriveItemId, ItemChange>>);
+
+impl LocalChanges {
+    fn lock(&self) -> MutexGuard<'_, HashMap<DriveItemId, ItemChange>> {
+        self.0.lock().expect("local changes poisoned")
+    }
+}
+
 /// Brings an account's index up to date: lists the whole Drive the first
 /// time (and every `REBUILD_INTERVAL`), then reads only the change feed.
 pub struct UpdateIndex<'a, A, C, D, I> {
     tokens: &'a TokenProvider<A, C>,
     drive: &'a D,
     index: &'a I,
+    local: &'a LocalChanges,
 }
 
 impl<'a, A, C, D, I> UpdateIndex<'a, A, C, D, I>
@@ -43,15 +56,31 @@ where
     D: DriveService,
     I: DriveIndex,
 {
-    pub fn new(tokens: &'a TokenProvider<A, C>, drive: &'a D, index: &'a I) -> Self {
+    /// `local`: of the [`IndexedDrive`] that changes this account's Drive.
+    pub fn new(
+        tokens: &'a TokenProvider<A, C>,
+        drive: &'a D,
+        index: &'a I,
+        local: &'a LocalChanges,
+    ) -> Self {
         Self {
             tokens,
             drive,
             index,
+            local,
         }
     }
 
     pub async fn execute(&self, account: &Account) -> Result<IndexUpdate, AppError> {
+        let result = self.update(account).await;
+        if self.tokens.refused(account, &result) {
+            return self.update(account).await;
+        }
+        result
+    }
+
+    async fn update(&self, account: &Account) -> Result<IndexUpdate, AppError> {
+        self.local.lock().clear();
         let status = self.index.status(&account.id).map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
         // A build time in the future (clock changed) also rebuilds.
@@ -74,10 +103,18 @@ where
                 .set_drives(&account.id, &drives)
                 .map_err(AppError::Storage)?;
         }
+        // Held until applied, so no change made here gets in between.
+        let local = self.local.lock();
+        let mut changes = changed.changes;
+        let all = changes.len();
+        changes.retain(|change| !local.contains_key(id_of(change)));
+        // Those passed over are read again next time.
+        let cursor = (changes.len() == all).then_some(changed.cursor.as_str());
         let folders = self
             .index
-            .apply(&account.id, &changed.changes, Some(&changed.cursor))
+            .apply(&account.id, &changes, cursor)
             .map_err(AppError::Storage)?;
+        drop(local);
         Ok(IndexUpdate {
             rebuilt: false,
             folders,
@@ -103,9 +140,22 @@ where
                     .map_err(AppError::Drive)?,
             );
         }
+        let local = self.local.lock();
+        items.retain(|item| !local.contains_key(&item.id));
+        items.extend(local.values().filter_map(|change| match change {
+            ItemChange::Changed(item) => Some(item.clone()),
+            ItemChange::Removed(_) => None,
+        }));
         self.index
             .rebuild(&account.id, &drives, &items, &cursor, SystemTime::now())
             .map_err(AppError::Storage)
+    }
+}
+
+fn id_of(change: &ItemChange) -> &DriveItemId {
+    match change {
+        ItemChange::Changed(item) => &item.id,
+        ItemChange::Removed(id) => id,
     }
 }
 
@@ -116,6 +166,7 @@ pub struct IndexedDrive<D, I> {
     drive: D,
     index: I,
     account: AccountId,
+    local: LocalChanges,
 }
 
 impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
@@ -124,7 +175,12 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
             drive,
             index,
             account,
+            local: LocalChanges::default(),
         }
+    }
+
+    pub fn local_changes(&self) -> &LocalChanges {
+        &self.local
     }
 
     #[cfg(test)]
@@ -139,9 +195,13 @@ impl<D: DriveService, I: DriveIndex> IndexedDrive<D, I> {
     /// Ahead of the change feed. If recording fails, the feed brings the
     /// change a little later.
     fn record(&self, change: ItemChange) {
+        let mut local = self.local.lock();
         if self.ready() {
-            let _ = self.index.apply(&self.account, &[change], None);
+            let _ = self
+                .index
+                .apply(&self.account, std::slice::from_ref(&change), None);
         }
+        local.insert(id_of(&change).clone(), change);
     }
 }
 

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use astradrive_domain::Account;
+use astradrive_domain::{Account, AccountId};
 
 use crate::AppError;
 use crate::ports::{AccessToken, Authenticator, CredentialStore};
@@ -11,12 +11,27 @@ use crate::ports::{AccessToken, Authenticator, CredentialStore};
 /// expires in the middle of a request.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
+/// By both clocks: one stands still while the computer sleeps, the other may
+/// be set back.
+#[derive(Clone, Copy)]
+struct Expiry(Instant, SystemTime);
+
+impl Expiry {
+    fn after(time: Duration) -> Self {
+        Self(Instant::now() + time, SystemTime::now() + time)
+    }
+
+    fn passed(self) -> bool {
+        Instant::now() >= self.0 || SystemTime::now() >= self.1
+    }
+}
+
 /// Hands out access tokens for accounts, refreshing them only when needed.
 /// Shared by all use cases that call Google APIs.
 pub struct TokenProvider<A, C> {
     auth: A,
     credentials: C,
-    cache: Mutex<HashMap<astradrive_domain::AccountId, (AccessToken, Instant)>>,
+    cache: Mutex<HashMap<AccountId, (AccessToken, Expiry)>>,
 }
 
 impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
@@ -37,9 +52,8 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
     }
 
     pub async fn access_token(&self, account: &Account) -> Result<AccessToken, AppError> {
-        if let Some((token, valid_until)) =
-            self.cache.lock().expect("lock poisoned").get(&account.id)
-            && Instant::now() < *valid_until
+        if let Some((token, expiry)) = self.cache.lock().expect("lock poisoned").get(&account.id)
+            && !expiry.passed()
         {
             return Ok(token.clone());
         }
@@ -56,12 +70,23 @@ impl<A: Authenticator, C: CredentialStore> TokenProvider<A, C> {
                 AppError::Auth(e)
             }
         })?;
-        let valid_until = Instant::now() + grant.expires_in.saturating_sub(EXPIRY_MARGIN);
+        let expiry = Expiry::after(grant.expires_in.saturating_sub(EXPIRY_MARGIN));
         self.cache
             .lock()
             .expect("lock poisoned")
-            .insert(account.id.clone(), (grant.token.clone(), valid_until));
+            .insert(account.id.clone(), (grant.token.clone(), expiry));
         Ok(grant.token)
+    }
+
+    /// Whether a request failed because Google does not accept the token (it
+    /// was withdrawn, or a clock is off). It is forgotten then: the next one
+    /// may work.
+    pub fn refused<T>(&self, account: &Account, result: &Result<T, AppError>) -> bool {
+        let refused = matches!(result, Err(AppError::Drive(e)) if e.is_unauthorized());
+        if refused {
+            self.forget(account);
+        }
+        refused
     }
 
     /// Forgets the cached token, e.g. after the account is removed.
@@ -93,6 +118,16 @@ mod tests {
         tokens.forget(&ana);
         tokens.access_token(&ana).await.unwrap();
         assert_eq!(tokens.auth().refresh_count(), 2);
+    }
+
+    #[test]
+    fn a_token_expires_by_either_clock() {
+        let (hour, now) = (Duration::from_secs(3600), SystemTime::now());
+        let later = Instant::now() + hour;
+        assert!(!Expiry(later, now + hour).passed());
+        // Woken up after its time, or the clock set back.
+        assert!(Expiry(later, now - hour).passed());
+        assert!(Expiry(Instant::now(), now + hour).passed());
     }
 
     #[tokio::test]

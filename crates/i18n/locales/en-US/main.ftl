@@ -41,7 +41,8 @@ status-uploading = { $count ->
 status-problem = Problem with { $email }: { $message }
 
 status-attention = Needs your attention
-status-downloading = Downloading for offline use · { $size } left
+status-downloading = Downloading offline files
+status-left = { $size } left
 status-download-failed = { $count ->
     [one] 1 file could not be downloaded for offline use
    *[other] { $count } files could not be downloaded for offline use

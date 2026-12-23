@@ -60,6 +60,7 @@ fn world(listing_ttl: Duration) -> World {
             open_quiet: Duration::ZERO,
             retry_backoff: Duration::ZERO,
             offline_backoff: Duration::ZERO,
+            recheck_after: Duration::ZERO,
         }),
     }
 }
@@ -982,9 +983,14 @@ impl IndexWorld {
 
     /// Runs an index update as the mount's task does.
     async fn update(&self) -> Result<IndexUpdate, AppError> {
-        let update = UpdateIndex::new(&self.tokens, self.fake(), self.index())
-            .execute(&self.account)
-            .await?;
+        let update = UpdateIndex::new(
+            &self.tokens,
+            self.fake(),
+            self.index(),
+            self.drive.local_changes(),
+        )
+        .execute(&self.account)
+        .await?;
         self.state.index_changed(&update);
         Ok(update)
     }
@@ -1341,7 +1347,7 @@ async fn names_kept_by_background_listings_are_recorded_too() {
 
     // Changes reach the index, and the expired listing is refreshed.
     w.fake().move_to("0a", "docs");
-    UpdateIndex::new(&w.tokens, w.fake(), w.index())
+    UpdateIndex::new(&w.tokens, w.fake(), w.index(), w.drive.local_changes())
         .execute(&w.account)
         .await
         .unwrap();
@@ -1697,4 +1703,5 @@ async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
     assert_eq!(w.staging.count(), 0);
 }
 
+mod races;
 mod safety;

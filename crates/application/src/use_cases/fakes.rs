@@ -219,6 +219,14 @@ pub struct FakeDrive {
     pub breaks_above: AtomicUsize,
     /// This many uploads arrive as something else than was sent.
     pub garble: AtomicUsize,
+    /// Pauses before the next upload's content is read, as sending a large
+    /// file takes long.
+    pub next_session_lag: AtomicUsize,
+    /// Pauses before the change feed and listings of whole drives arrive,
+    /// which tell how things were when asked.
+    pub feed_lag: AtomicUsize,
+    /// The access token is not accepted.
+    pub expired: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -328,6 +336,9 @@ impl FakeDrive {
             lose_answers: AtomicUsize::new(0),
             breaks_above: AtomicUsize::new(usize::MAX),
             garble: AtomicUsize::new(0),
+            next_session_lag: AtomicUsize::new(0),
+            feed_lag: AtomicUsize::new(0),
+            expired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -488,6 +499,9 @@ impl FakeDrive {
         if self.offline.load(Ordering::Relaxed) {
             return Err(PortError::unreachable("no internet"));
         }
+        if self.expired.load(Ordering::Relaxed) {
+            return Err(PortError::unauthorized("HTTP 401: Invalid Credentials"));
+        }
         if token.secret() == FakeAuth::ACCESS_TOKEN {
             Ok(())
         } else {
@@ -592,27 +606,33 @@ impl DriveService for FakeDrive {
     ) -> Result<ChangedItems, PortError> {
         self.check(token)?;
         self.changes_calls.fetch_add(1, Ordering::Relaxed);
-        let mut state = self.state();
-        let current = state.version.to_string();
-        let drives_changed = std::mem::take(&mut state.drives_changed);
-        let mut changes = Vec::new();
-        if cursor != current {
-            changes.extend(
-                state
-                    .items
-                    .values()
-                    .filter(|i| i.id.as_str() != "root")
-                    .cloned()
-                    .map(ItemChange::Changed),
-            );
-            changes.extend(
-                state
-                    .bin
-                    .values()
-                    .flat_map(|(_, hidden)| hidden)
-                    .filter(|i| !state.items.contains_key(&i.id))
-                    .map(|i| ItemChange::Removed(i.id.clone())),
-            );
+        let (changes, drives_changed, current) = {
+            let mut state = self.state();
+            let current = state.version.to_string();
+            let drives_changed = std::mem::take(&mut state.drives_changed);
+            let mut changes = Vec::new();
+            if cursor != current {
+                changes.extend(
+                    state
+                        .items
+                        .values()
+                        .filter(|i| i.id.as_str() != "root")
+                        .cloned()
+                        .map(ItemChange::Changed),
+                );
+                changes.extend(
+                    state
+                        .bin
+                        .values()
+                        .flat_map(|(_, hidden)| hidden)
+                        .filter(|i| !state.items.contains_key(&i.id))
+                        .map(|i| ItemChange::Removed(i.id.clone())),
+                );
+            }
+            (changes, drives_changed, current)
+        };
+        for _ in 0..self.feed_lag.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
         }
         Ok(ChangedItems {
             changes,
@@ -627,16 +647,22 @@ impl DriveService for FakeDrive {
         drive: &Drive,
     ) -> Result<Vec<DriveItem>, PortError> {
         self.check(token)?;
-        let state = self.state();
-        if state.failing.contains(&drive.root) {
-            return Err(PortError::new("listing failed"));
+        let items = {
+            let state = self.state();
+            if state.failing.contains(&drive.root) {
+                return Err(PortError::new("listing failed"));
+            }
+            state
+                .items
+                .values()
+                .filter(|i| i.id != drive.root)
+                .cloned()
+                .collect()
+        };
+        for _ in 0..self.feed_lag.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
         }
-        Ok(state
-            .items
-            .values()
-            .filter(|i| i.id != drive.root)
-            .cloned()
-            .collect())
+        Ok(items)
     }
 
     async fn create_folder(
@@ -675,12 +701,20 @@ impl DriveService for FakeDrive {
         if self.slow_sessions.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
+        for _ in 0..self.next_session_lag.swap(0, Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
         if size > self.breaks_above.load(Ordering::Relaxed) as u64 {
             return Err(PortError::unreachable("connection reset by peer"));
         }
+        if let UploadTarget::New { id, .. } = &target
+            && self.state().items.contains_key(*id)
+        {
+            return Err(PortError::new("409: a file with this id exists"));
+        }
         let mut bytes = Vec::new();
         let mut buf = [0; 4];
-        loop {
+        while (bytes.len() as u64) < size {
             let read = content.read(&mut buf).await?;
             if read == 0 {
                 break;
@@ -900,7 +934,7 @@ impl BlockCache for InMemoryBlocks {
         Ok(())
     }
 
-    fn contains(&self, key: &BlockKey) -> bool {
+    fn contains(&self, key: &BlockKey, _: u64) -> bool {
         self.0.lock().unwrap().contains_key(key)
     }
 
