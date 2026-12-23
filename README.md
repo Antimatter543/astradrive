@@ -1,8 +1,11 @@
 <p align="center"><img src="data/icons/app.svg" alt="" width="112"></p>
 <h1 align="center">AstraDrive</h1>
-<p align="center">Your Google Drive as a normal folder on Linux, including without internet.</p>
+<p align="center">A free, open-source Google Drive client for Linux.<br>Your Drive as a normal folder, including without internet.</p>
+<p align="center"><a href="https://raeduslabs.com/astradrive/">Website</a> · <a href="#install">Install</a> · <a href="#questions">Questions</a></p>
 
-AstraDrive does for Linux what Google Drive for desktop does for Windows:
+<p align="center"><img src="docs/images/home.webp" alt="AstraDrive's window: up to date, with the account, Available Offline and Google Drive Trash" width="620"></p>
+
+Google has no Drive app for Linux. AstraDrive does there what Google Drive for desktop does on Windows:
 
 - **Your whole Drive in one folder** (`~/GoogleDrive/<email>`), My Drive and shared drives, for several accounts. Files download when you open them, so it takes almost no space.
 - **Available offline**: mark files, folders, or all of My Drive to keep them on the computer. You can edit them without internet; changes upload when you reconnect.
@@ -12,6 +15,8 @@ AstraDrive does for Linux what Google Drive for desktop does for Windows:
 - **A command line** for everything the app does: `astradrive --help`.
 
 It speaks English, Portuguese and Spanish.
+
+<p align="center"><img src="docs/images/dolphin.webp" alt="Google Drive files in KDE's Dolphin: ticks on offline files, clouds on online-only ones, and Available Offline in the menu" width="620"></p>
 
 ## How it treats your files
 
@@ -50,6 +55,20 @@ Open AstraDrive and sign in. From then on it starts with your session; *Preferen
 - "Shared with me", Drive shortcuts and files their owner does not let you download are not shown.
 - Files copied in keep their dates; folders do not, and changing only the date of a file already in Drive (`touch`) does nothing. Permissions and owners are not kept.
 - The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
+
+## Questions
+
+**How is it different from `rclone mount`?** rclone is a command-line tool for dozens of cloud services, and the better choice for servers and scripts. AstraDrive only does Google Drive, but has an app, lets you pick files to keep offline, and uploads what you edited offline when you reconnect.
+
+**Is it an alternative to Insync?** For Google Drive on Linux, yes, and it is free. Insync also does OneDrive and Dropbox, runs on Windows and macOS, and comes with support.
+
+**Does it work on GNOME, or on Ubuntu 26.04?** It is a GTK app and its folder opens in any file manager, but it is made and tested on Ubuntu 24.04 with KDE. GNOME 50 [removed its own Google Drive support](https://astraedus.dev/blog/google-drive-gnome-50-ubuntu-26-04/).
+
+**Why does Google ask me to sign in every 7 days?** Your Google client is still in *Testing*. [Publish it, or use Google's Personal mode](https://astraedus.dev/blog/google-oauth-refresh-token-expires-7-days/).
+
+**Is it made by Google?** No. It is an independent project that uses Google's public Drive API.
+
+More: [Google Drive clients for Linux compared](https://astraedus.dev/blog/google-drive-linux-clients-compared-2026/) · [Google Drive API gotchas](https://astraedus.dev/blog/google-drive-api-gotchas/)
 
 ## Credits
 
