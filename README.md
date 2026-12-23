@@ -48,6 +48,7 @@ Open AstraDrive and sign in. From then on it starts with your session; *Preferen
 
 - Google Docs, Sheets and Slides are links that open in the browser; they cannot be edited offline.
 - "Shared with me", Drive shortcuts and files their owner does not let you download are not shown.
+- Files copied in keep their dates; folders do not, and changing only the date of a file already in Drive (`touch`) does nothing. Permissions and owners are not kept.
 - The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
 
 ## Credits

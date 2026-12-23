@@ -18,7 +18,7 @@ impl World {
         node
     }
 
-    async fn new_file(&self, dir: NodeId, name: &str, text: &str) -> NodeId {
+    pub async fn new_file(&self, dir: NodeId, name: &str, text: &str) -> NodeId {
         let node = self.fs().create(dir, name).await.unwrap().attr.id;
         self.fs().hold(node);
         self.fs().write(node, 0, text.as_bytes()).unwrap();

@@ -36,6 +36,8 @@ struct MetaFile {
     target: TargetFile,
     modified_nanos: u64,
     #[serde(default)]
+    dated_nanos: Option<u64>,
+    #[serde(default)]
     sent: Option<String>,
     #[serde(default)]
     complete: bool,
@@ -103,13 +105,8 @@ impl DiskStaging {
                     id: id.as_ref().map(ToString::to_string),
                 },
             },
-            modified_nanos: u64::try_from(
-                file.modified
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos(),
-            )
-            .unwrap_or(u64::MAX),
+            modified_nanos: nanos(file.modified),
+            dated_nanos: file.dated.map(nanos),
             sent: file.sent.clone(),
             complete: file.complete,
             trashed: file.trashed,
@@ -130,6 +127,15 @@ impl DiskStaging {
     }
 }
 
+fn nanos(time: SystemTime) -> u64 {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH);
+    u64::try_from(since.unwrap_or_default().as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn from_nanos(nanos: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)
+}
+
 fn load_meta(path: &Path) -> io::Result<StagedFile> {
     let mut text = String::new();
     File::open(path)?.read_to_string(&mut text)?;
@@ -147,7 +153,8 @@ fn load_meta(path: &Path) -> io::Result<StagedFile> {
                 id: id.map(DriveItemId::new),
             },
         },
-        modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(meta.modified_nanos),
+        modified: from_nanos(meta.modified_nanos),
+        dated: meta.dated_nanos.map(from_nanos),
         sent: meta.sent,
         complete: meta.complete,
         trashed: meta.trashed,
@@ -265,6 +272,7 @@ mod tests {
                 base_version: "md5".into(),
             },
             modified: SystemTime::UNIX_EPOCH + Duration::from_nanos(1_700_000_000_123_456_789),
+            dated: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
             sent: Some("sent".into()),
             complete: true,
             trashed: true,

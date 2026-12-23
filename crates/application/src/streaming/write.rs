@@ -157,6 +157,7 @@ where
             name: name.to_owned(),
             target: StagedTarget::New { parent, id: None },
             modified: SystemTime::now(),
+            dated: None,
             sent: None,
             complete: false,
             trashed: false,
@@ -240,7 +241,8 @@ where
                                 id,
                                 base_version: version,
                             },
-                            modified: modified.unwrap_or_else(SystemTime::now),
+                            modified: SystemTime::now(),
+                            dated: modified,
                             sent: None,
                             complete: true,
                             trashed: false,
@@ -322,8 +324,14 @@ where
             staging.touch();
             staging.saved && !staging.file.complete
         };
-        if !saved {
-            self.record(key, true, |file| file.complete = false)?;
+        if !saved && let Err(e) = self.record(key, true, |file| file.complete = false) {
+            // Refused, as on a full disk: nothing will change.
+            if let Some(staging) = self.state.table().staged.get_mut(key)
+                && staging.generation == staging.uploaded + 1
+            {
+                staging.generation -= 1;
+            }
+            return Err(e);
         }
         Ok(true)
     }
@@ -359,6 +367,32 @@ where
                 return Ok(());
             }
         }
+    }
+
+    /// Gives a file written here the date a program wants for it. Files
+    /// already in Drive keep theirs.
+    pub fn set_modified(&self, node: NodeId, date: SystemTime) -> Result<(), StreamError> {
+        let Ok(key) = self.staged_key(node) else {
+            return Ok(());
+        };
+        {
+            let mut table = self.state.table();
+            let open = table.is_open(&key);
+            match table.staged.get_mut(&key) {
+                Some(staging) if staging.generation > 0 => {
+                    // It may just be uploading, with its date until now.
+                    staging.generation += 1;
+                    staging.file.dated = Some(date);
+                }
+                _ => return Ok(()),
+            }
+            if open {
+                // Closing it saves that.
+                return Ok(());
+            }
+        }
+        self.record(&key, true, |_| {})?;
+        Ok(())
     }
 
     fn resize(&self, key: &str, len: u64) -> Result<bool, StreamError> {
@@ -601,9 +635,14 @@ where
         }
         let name_in_drive = drive_name(new_name, &kind);
         let to_folder = (old_parent != new_parent).then(|| new_parent.clone());
+        // Only moved: then it is not cut or changed there because it cannot be
+        // shown in full here, and a new name it got elsewhere stays.
+        let known = self.drive.known_item(&drive_id);
+        let same = known.is_some_and(|i| super::local_name(&i.name, &i.kind) == new_name);
+        let name = (!same || to_folder.is_none()).then_some(name_in_drive);
         let change = LocalChange::Move {
             to: to_folder,
-            name: Some(name_in_drive.clone()),
+            name: name.clone(),
         };
         self.change(&drive_id, Some(&old_parent), change).await?;
         // Only now, so whatever goes wrong before leaves both. It goes to the
@@ -617,8 +656,8 @@ where
             // It may get a number after its name there.
             table.invalidate(new_dir);
         }
-        if let Content::Staged(key) = &content {
-            self.record(key, false, |file| file.name = name_in_drive)?;
+        if let (Content::Staged(key), Some(name)) = (&content, name) {
+            self.record(key, false, |file| file.name = name)?;
         }
         Ok(())
     }
@@ -659,7 +698,9 @@ where
             table.shown.insert(to.node, name.to_owned());
             table.invalidate(to.dir);
             if let Some(staging) = table.staged.get_mut(key) {
+                let dated = staging.file.dated;
                 staging.touch();
+                staging.file.dated = dated;
             }
         } else {
             table.list_child(to.dir, name, to.node);
@@ -924,6 +965,7 @@ fn show_uploaded(table: &mut Table, key: &str) {
     let Some(staging) = table.staged.remove(key) else {
         return;
     };
+    let modified = staging.file.date();
     let StagedTarget::Existing { id, base_version } = staging.file.target else {
         return; // Always one once uploaded.
     };
@@ -939,7 +981,7 @@ fn show_uploaded(table: &mut Table, key: &str) {
                     // It was open for writing.
                     editable: true,
                 },
-                modified: staging.file.modified,
+                modified,
             },
         );
         // It may have changed in Drive meanwhile.

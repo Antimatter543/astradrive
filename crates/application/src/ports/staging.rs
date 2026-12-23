@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use astradrive_domain::DriveItemId;
 use astradrive_domain::local_name::is_ignored;
@@ -29,7 +29,11 @@ pub struct StagedFile {
     /// Name in Drive.
     pub name: String,
     pub target: StagedTarget,
+    /// The last change here.
     pub modified: SystemTime,
+    /// The date a program gave it after that, as when copying a file with its
+    /// date.
+    pub dated: Option<SystemTime>,
     /// MD5 of the last content sent whole to Drive without knowing yet
     /// whether it arrived.
     pub sent: Option<String>,
@@ -42,6 +46,15 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
+    /// Its date, as exactly as Drive keeps it: were it to change once
+    /// uploaded, editors would take that for a change by someone else.
+    pub fn date(&self) -> SystemTime {
+        let date = self.dated.unwrap_or(self.modified);
+        let since = date.duration_since(SystemTime::UNIX_EPOCH);
+        let millis = since.unwrap_or_default().as_millis();
+        SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
+    }
+
     /// Never uploaded: a temporary file of some program. Not if Drive has a
     /// file of such a name, which can be edited like any other.
     pub fn stays_here(&self) -> bool {

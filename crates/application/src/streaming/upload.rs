@@ -168,6 +168,7 @@ where
                 .staged
                 .values()
                 .filter(|s| s.dirty() && !s.file.stays_here())
+                .filter(|s| !table.uploading.contains_key(&s.file.key))
                 .filter(|s| !not_there_yet.contains(s.place()))
                 .filter(|s| match which {
                     Uploads::All => true,
@@ -770,7 +771,7 @@ where
         }
         let sent = self
             .drive
-            .upload(token, target, len, file.modified, &mut reader)
+            .upload(token, target, len, file.date(), &mut reader)
             .await;
         if clash.load(Ordering::Relaxed) {
             return Ok(None);
@@ -1016,8 +1017,9 @@ where
             return Ok(None);
         };
         staging.saved = save;
-        // The only detail changed without this lock, by every write.
-        file.modified = file.modified.max(staging.file.modified);
+        // The only details changed without this lock, by every write.
+        file.modified = staging.file.modified;
+        file.dated = staging.file.dated;
         let before = std::mem::replace(&mut staging.file, file.clone()).target;
         table.retargeted(key, &before);
         Ok(Some(file))

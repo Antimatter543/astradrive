@@ -59,6 +59,8 @@ pub trait StreamBackend: Send + Sync + 'static {
     fn write(&self, id: NodeId, offset: u64, data: &[u8]) -> Result<u32, StreamError>;
     fn set_len(&self, id: NodeId, len: u64)
     -> impl Future<Output = Result<(), StreamError>> + Send;
+    /// The date a program gives a file.
+    fn set_modified(&self, id: NodeId, date: SystemTime) -> Result<(), StreamError>;
     /// A program closed a file it had open for writing.
     fn close_write(&self, id: NodeId) -> Result<(), StreamError>;
     /// Makes what was written so far survive a power cut.
@@ -232,7 +234,7 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         _gid: Option<u32>,
         size: Option<u64>,
         _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _ctime: Option<SystemTime>,
         _fh: Option<FileHandle>,
         _crtime: Option<SystemTime>,
@@ -241,10 +243,19 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        // Only the size matters; owners, modes and times are Drive's.
+        // Owners and modes are not kept in Drive.
         self.spawn(|backend, owner| async move {
             if let Some(size) = size
                 && let Err(e) = backend.set_len(ino.0, size).await
+            {
+                return reply.error(errno(&*backend, &e));
+            }
+            let date = mtime.map(|time| match time {
+                TimeOrNow::SpecificTime(date) => date,
+                TimeOrNow::Now => SystemTime::now(),
+            });
+            if let Some(date) = date
+                && let Err(e) = backend.set_modified(ino.0, date)
             {
                 return reply.error(errno(&*backend, &e));
             }
@@ -720,6 +731,9 @@ mod tests {
             Ok(u32::try_from(data.len()).unwrap())
         }
         async fn set_len(&self, _: NodeId, _: u64) -> Result<(), StreamError> {
+            Ok(())
+        }
+        fn set_modified(&self, _: NodeId, _: SystemTime) -> Result<(), StreamError> {
             Ok(())
         }
         /// As if the disk were slow.

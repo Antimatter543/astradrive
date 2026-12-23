@@ -309,14 +309,15 @@ where
         parent: &DriveItemId,
         name: &str,
     ) -> Result<DriveItem, StreamError> {
-        let name = drive_name(name, &item.kind);
+        // Not cut or changed there because it cannot be shown in full here.
+        let same = super::local_name(&item.name, &item.kind) == name;
         let from = item.parents.first();
-        if from == Some(parent) && item.name == name {
+        if from == Some(parent) && same {
             return Ok(item.clone());
         }
         let change = LocalChange::Move {
             to: (from != Some(parent)).then(|| parent.clone()),
-            name: Some(name),
+            name: (!same).then(|| drive_name(name, &item.kind)),
         };
         let moved = self.change(&item.id, from, change).await?;
         moved.ok_or(StreamError::NotFound)

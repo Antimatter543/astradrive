@@ -251,6 +251,7 @@ impl Staging {
         self.generation += 1;
         self.changed = Instant::now();
         self.file.modified = SystemTime::now();
+        self.file.dated = None;
     }
 
     fn dirty(&self) -> bool {
@@ -346,7 +347,7 @@ impl Table {
             Content::Shortcut { bytes, .. } => (NodeKind::File, bytes.len() as u64, node.modified),
             Content::Staged(key) => {
                 let staging = self.staged.get(key)?;
-                (NodeKind::File, staging.len, staging.file.modified)
+                (NodeKind::File, staging.len, staging.file.date())
             }
         };
         Some(NodeAttr {

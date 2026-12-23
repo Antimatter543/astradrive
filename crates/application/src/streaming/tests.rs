@@ -1748,6 +1748,7 @@ async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
     assert!(w.fake().find("docs", "draft.txt").is_some());
 }
 
+mod dates_and_names;
 mod queue;
 mod races;
 mod safety;

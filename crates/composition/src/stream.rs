@@ -268,27 +268,37 @@ impl AccountStream {
     }
 
     /// Uploads what is ready, small files side by side: Google takes over a
-    /// second for each, however small.
+    /// second for each, however small. Looks again meanwhile for what became
+    /// ready, so a document saved during a large copy does not wait for all
+    /// of it.
     async fn upload_pending(self: &Arc<Self>, which: Uploads) {
-        let ready = self.fs().ready_uploads(which);
-        let workers = match which {
+        let at_once = match which {
             Uploads::Large => 1,
-            _ => UPLOAD_WORKERS.min(ready.len()),
+            _ => UPLOAD_WORKERS,
         };
-        let ready = Arc::new(Mutex::new(VecDeque::from(ready)));
         let mut running = tokio::task::JoinSet::new();
-        for _ in 0..workers {
-            let (stream, ready) = (self.clone(), ready.clone());
-            running.spawn(async move {
-                let next = || ready.lock().ok()?.pop_front();
-                while let Some(file) = next() {
+        let mut ready = VecDeque::from(self.fs().ready_uploads(which));
+        let mut looked = Instant::now();
+        loop {
+            if looked.elapsed() >= UPLOAD_CHECK_INTERVAL {
+                ready = self.fs().ready_uploads(which).into();
+                looked = Instant::now();
+            }
+            while running.len() < at_once
+                && let Some(file) = ready.pop_front()
+            {
+                let stream = self.clone();
+                running.spawn(async move {
                     if let Some(result) = stream.fs().upload_ready(&file).await {
                         stream.uploaded(file.name, result);
                     }
-                }
-            });
+                });
+            }
+            let ended = tokio::time::timeout(UPLOAD_CHECK_INTERVAL, running.join_next()).await;
+            if matches!(ended, Ok(None)) {
+                return;
+            }
         }
-        while running.join_next().await.is_some() {}
     }
 
     /// Being offline is no problem to tell the user about each time: only
@@ -364,6 +374,12 @@ impl StreamBackend for AccountStream {
 
     async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
         self.fs().set_len(id, len).await?;
+        self.wake_uploads();
+        Ok(())
+    }
+
+    fn set_modified(&self, id: NodeId, date: SystemTime) -> Result<(), StreamError> {
+        self.fs().set_modified(id, date)?;
         self.wake_uploads();
         Ok(())
     }
