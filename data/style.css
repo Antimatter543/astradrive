@@ -1,0 +1,17 @@
+/* AstraDrive's own touches on libadwaita. Dark-only colors: style-dark.css. */
+@define-color accent_bg_color #2563eb;
+@define-color accent_fg_color #ffffff;
+@define-color accent_color #1d4fd7;
+
+.status-badge { min-width: 48px; min-height: 48px; border-radius: 999px; }
+.status-badge.ok { color: @success_color; background: alpha(@success_color, 0.14); }
+.status-badge.busy { color: @accent_color; background: alpha(@accent_bg_color, 0.16); }
+.status-badge.problem { color: @warning_color; background: alpha(@warning_color, 0.16); }
+.status-badge.offline { color: alpha(currentColor, 0.7); background: alpha(currentColor, 0.1); }
+.status-badge.busy image { animation: turn 1.6s linear infinite; }
+@keyframes turn { to { -gtk-icon-transform: rotate(360deg); } }
+
+.account-header { padding: 14px 8px 14px 14px; }
+progressbar.storage > trough,
+progressbar.storage > trough > progress { min-height: 6px; border-radius: 999px; }
+progressbar.storage.full > trough > progress { background: @warning_bg_color; }

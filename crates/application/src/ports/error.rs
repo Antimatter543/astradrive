@@ -1,0 +1,61 @@
+use std::error::Error;
+
+use thiserror::Error;
+
+/// Failure of an adapter behind a port. Opaque to the application layer.
+#[derive(Debug, Error)]
+#[error("{source}")]
+pub struct PortError {
+    source: Box<dyn Error + Send + Sync>,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Unreachable,
+    SignInExpired,
+    NotFound,
+    Other,
+}
+
+impl PortError {
+    pub fn new(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::of(Kind::Other, source)
+    }
+
+    /// The service could not be reached at all, as without internet: nothing
+    /// is wrong with the request, which is worth repeating later.
+    pub fn unreachable(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::of(Kind::Unreachable, source)
+    }
+
+    /// Google no longer accepts the stored credentials: only signing in again
+    /// helps.
+    pub fn sign_in_expired(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::of(Kind::SignInExpired, source)
+    }
+
+    /// The item asked about does not exist, or not for this account.
+    pub fn not_found(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::of(Kind::NotFound, source)
+    }
+
+    pub fn is_unreachable(&self) -> bool {
+        self.kind == Kind::Unreachable
+    }
+
+    pub fn is_sign_in_expired(&self) -> bool {
+        self.kind == Kind::SignInExpired
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.kind == Kind::NotFound
+    }
+
+    fn of(kind: Kind, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self {
+            source: source.into(),
+            kind,
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "astradrive-adapter-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fuser = "0.18"
+astradrive-application = { path = "../application" }
+astradrive-domain = { path = "../domain" }
+tokio = { version = "1.54.1", features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }

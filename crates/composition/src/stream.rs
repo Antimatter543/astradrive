@@ -1,0 +1,558 @@
+//! Streaming mounts: an account's whole Drive as a folder, read on demand and
+//! written through a staging area.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use astradrive_adapter_cache::DiskBlockCache;
+use astradrive_adapter_fuse::{Mount, StreamBackend};
+use astradrive_adapter_localfs::DiskStaging;
+use astradrive_adapter_sqlite::SqliteDriveIndex;
+use astradrive_application::ports::{PortError, StagingArea};
+use astradrive_application::streaming::{
+    Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, StreamConfig, StreamError, StreamState,
+    StreamingDrive, UpdateIndex, UploadOutcome, Uploads, Waiting,
+};
+use astradrive_domain::local_name::is_ignored;
+use astradrive_domain::{Account, StorageQuota};
+use astradrive_i18n::Localizer;
+
+use crate::Services;
+
+const QUOTA_TTL: Duration = Duration::from_secs(5 * 60);
+/// How often staged files are checked for uploading: new files once quiet
+/// (`StreamConfig::new_file_quiet`), failed ones after their backoff.
+const UPLOAD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Folders listed at once in the background (stale ones, and subfolders
+/// listed ahead of being opened).
+const LISTING_WORKERS: usize = 4;
+
+/// Something a mount did that is worth telling, already translated.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    Log(String),
+    /// A file changed in Drive while being edited here; this copy kept the edit.
+    ConflictCopy {
+        account: String,
+        name: String,
+    },
+    /// The folder a file belongs in is gone or read-only; it was saved in
+    /// this one instead.
+    MovedTo {
+        account: String,
+        name: String,
+        folder: String,
+    },
+    /// The account cannot be reached for a reason other than being offline.
+    Problem {
+        account: String,
+        message: String,
+    },
+    /// Whatever problem there was is over.
+    Recovered {
+        account: String,
+    },
+    /// Uploading failed; the content is safe and will be retried.
+    UploadFailed {
+        account: String,
+        name: String,
+        message: String,
+    },
+}
+
+pub type EventSink = Box<dyn Fn(StreamEvent) + Send + Sync>;
+
+type Drive = IndexedDrive<crate::GoogleDrive, Arc<SqliteDriveIndex>>;
+
+/// How a mount is doing.
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    /// Last time Drive was checked for changes; `None` if not yet.
+    pub last_check: Option<SystemTime>,
+    pub offline: bool,
+    /// Why Drive cannot be checked, already translated.
+    pub problem: Option<String>,
+}
+
+struct AccountStream {
+    services: Arc<Services>,
+    /// Drive as this mount sees it: listed from the index once it is built.
+    drive: Drive,
+    cache: Arc<DiskBlockCache>,
+    staging: Arc<DiskStaging>,
+    account: Account,
+    state: StreamState,
+    quota: Mutex<Option<(Instant, StorageQuota)>>,
+    events: EventSink,
+    i18n: Localizer,
+    /// Offline items whose folders were listed in this mount already.
+    preloaded: Mutex<std::collections::HashSet<astradrive_domain::DriveItemId>>,
+    /// Wakes the task listing folders in the background.
+    refresh: tokio::sync::Notify,
+    /// Wake the tasks uploading what was written: small files, and large ones.
+    uploads: [tokio::sync::Notify; 2],
+    /// Wakes the task checking Drive for changes.
+    check: tokio::sync::Notify,
+    health: Mutex<Health>,
+}
+
+type Fs<'a> = StreamingDrive<
+    'a,
+    crate::GoogleAuthenticator,
+    crate::KeyringCredentialStore,
+    Drive,
+    DiskBlockCache,
+    crate::TomlSettingsRepository,
+    DiskStaging,
+>;
+
+impl AccountStream {
+    fn fs(&self) -> Fs<'_> {
+        StreamingDrive::new(
+            &self.services.tokens,
+            &self.drive,
+            &*self.cache,
+            &self.services.local.settings,
+            &*self.staging,
+            &self.state,
+            &self.account,
+            crate::conflict_label(&self.i18n),
+        )
+    }
+
+    fn log_outcome(&self, name: String, outcome: UploadOutcome) {
+        if let Some(copy) = &outcome.conflict_copy {
+            (self.events)(StreamEvent::ConflictCopy {
+                account: self.account.email.to_string(),
+                name: copy.clone(),
+            });
+        }
+        if let Some(folder) = outcome.moved_to {
+            (self.events)(StreamEvent::MovedTo {
+                account: self.account.email.to_string(),
+                name: outcome.conflict_copy.unwrap_or(name),
+                folder,
+            });
+        }
+    }
+
+    fn wake_uploads(&self) {
+        for task in &self.uploads {
+            task.notify_one();
+        }
+    }
+
+    /// Lets the background task list what browsing queued.
+    fn wake_refresh(&self) {
+        if self.fs().refresh_pending() {
+            self.refresh.notify_one();
+        }
+    }
+
+    /// Lists queued folders, `LISTING_WORKERS` at a time, until none is left.
+    async fn refresh_listings(self: &Arc<Self>) {
+        let mut workers = tokio::task::JoinSet::new();
+        for _ in 0..LISTING_WORKERS {
+            let stream = self.clone();
+            workers.spawn(async move { while stream.fs().refresh_next().await {} });
+        }
+        while workers.join_next().await.is_some() {}
+    }
+
+    /// Brings the index up to date and forgets the listings it changed.
+    /// Failures are told once, until it works again.
+    async fn update_index(&self) {
+        let index = &*self.services.local.index;
+        let result = UpdateIndex::new(&self.services.tokens, &self.services.drive, index)
+            .execute(&self.account)
+            .await;
+        let account = self.account.email.to_string();
+        let now = match &result {
+            Ok(_) => Health {
+                last_check: Some(SystemTime::now()),
+                ..Health::default()
+            },
+            Err(e) => Health {
+                last_check: None,
+                offline: e.is_unreachable(),
+                problem: (!e.is_unreachable()).then(|| self.i18n.app_error(e)),
+            },
+        };
+        let before = {
+            let Ok(mut health) = self.health.lock() else {
+                return;
+            };
+            let last_check = now.last_check.or(health.last_check);
+            std::mem::replace(
+                &mut *health,
+                Health {
+                    last_check,
+                    ..now.clone()
+                },
+            )
+        };
+        if let Ok(update) = &result {
+            self.state.index_changed(update);
+            if before.offline || before.problem.is_some() {
+                self.state.retry_now();
+                self.wake_uploads();
+                (self.events)(StreamEvent::Recovered { account });
+            }
+        } else if let Some(message) = now.problem {
+            if before.problem.as_ref() != Some(&message) {
+                (self.events)(StreamEvent::Problem { account, message });
+            }
+        } else if !before.offline {
+            let offline = self.i18n.tr("status-offline");
+            (self.events)(StreamEvent::Log(format!("{account}: {offline}")));
+        }
+    }
+
+    /// Uploads what is ready. Being offline is no problem to tell the user
+    /// about each time: only logged, once until an upload works again.
+    async fn upload_pending(&self, which: Uploads, waiting: &mut bool) {
+        for (name, result) in self.fs().upload_pending(which).await {
+            match result {
+                Ok(outcome) => {
+                    *waiting = false;
+                    self.log_outcome(name, outcome);
+                }
+                Err(e) if e.is_unreachable() => {
+                    if !std::mem::replace(waiting, true) {
+                        (self.events)(StreamEvent::Log(format!(
+                            "{}: {}",
+                            self.account.email,
+                            self.i18n.tr("stream-waiting")
+                        )));
+                    }
+                }
+                Err(e) => (self.events)(StreamEvent::UploadFailed {
+                    account: self.account.email.to_string(),
+                    name,
+                    message: self.i18n.app_error(&e),
+                }),
+            }
+        }
+    }
+}
+
+impl StreamBackend for AccountStream {
+    fn attr(&self, id: NodeId) -> Option<NodeAttr> {
+        self.fs().attr(id)
+    }
+
+    async fn list(&self, dir: NodeId) -> Result<Vec<Entry>, StreamError> {
+        let entries = self.fs().list(dir).await;
+        self.wake_refresh();
+        entries
+    }
+
+    async fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
+        let entry = self.fs().lookup(dir, name).await;
+        self.wake_refresh();
+        entry
+    }
+
+    async fn read(&self, id: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
+        self.fs().read(id, offset, size).await
+    }
+
+    async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        let entry = self.fs().create(dir, name).await?;
+        self.fs().hold(entry.attr.id);
+        Ok(entry)
+    }
+
+    async fn open_write(&self, id: NodeId, truncate: bool) -> Result<(), StreamError> {
+        // Held first: an upload ending meanwhile must not drop its content.
+        self.fs().hold(id);
+        let opened = self.fs().open_write(id, truncate).await;
+        if opened.is_err() {
+            let _ = self.fs().release(id);
+        }
+        opened
+    }
+
+    fn write(&self, id: NodeId, offset: u64, data: &[u8]) -> Result<u32, StreamError> {
+        self.fs().write(id, offset, data)
+    }
+
+    async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
+        self.fs().set_len(id, len).await
+    }
+
+    fn close_write(&self, id: NodeId) -> Result<(), StreamError> {
+        self.fs().release(id)?;
+        self.wake_uploads();
+        Ok(())
+    }
+
+    fn sync(&self, id: NodeId) -> Result<(), StreamError> {
+        self.fs().sync(id)
+    }
+
+    fn status(&self, id: NodeId) -> Option<FileStatus> {
+        self.fs().status(id)
+    }
+
+    async fn mkdir(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
+        self.fs().mkdir(dir, name).await
+    }
+
+    async fn unlink(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.fs().unlink(dir, name).await
+    }
+
+    async fn rmdir(&self, dir: NodeId, name: &str) -> Result<(), StreamError> {
+        self.fs().rmdir(dir, name).await
+    }
+
+    async fn rename(
+        &self,
+        dir: NodeId,
+        name: &str,
+        new_dir: NodeId,
+        new_name: &str,
+    ) -> Result<(), StreamError> {
+        self.fs().rename(dir, name, new_dir, new_name).await?;
+        // Saving through a temporary file ends this way.
+        self.wake_uploads();
+        Ok(())
+    }
+
+    async fn quota(&self) -> Option<StorageQuota> {
+        if let Some((at, quota)) = *self.quota.lock().ok()?
+            && at.elapsed() < QUOTA_TTL
+        {
+            return Some(quota);
+        }
+        let info = self
+            .services
+            .account_status()
+            .execute(&self.account)
+            .await
+            .ok()?;
+        *self.quota.lock().ok()? = Some((Instant::now(), info.quota));
+        Some(info.quota)
+    }
+
+    fn report(&self, error: &StreamError) {
+        let message = match error {
+            StreamError::Failed(e) => self.i18n.app_error(e),
+            other => format!("{other:?}"),
+        };
+        (self.events)(StreamEvent::Log(format!(
+            "{}: {message}",
+            self.account.email
+        )));
+    }
+}
+
+/// Opens the block cache in the XDG cache directory, shared by all accounts.
+pub fn open_cache(i18n: &Localizer, limit: u64) -> Result<Arc<DiskBlockCache>, String> {
+    let dir =
+        astradrive_adapter_config::cache_dir().ok_or_else(|| i18n.tr("error-no-config-dir"))?;
+    DiskBlockCache::open(dir.join("blocks"), limit)
+        .map(Arc::new)
+        .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))
+}
+
+/// A mounted account; dropping it stops retrying uploads and unmounts.
+pub struct StreamMount {
+    _mount: Mount,
+    uploads: [tokio::task::JoinHandle<()>; 2],
+    refresh: tokio::task::JoinHandle<()>,
+    index: tokio::task::JoinHandle<()>,
+    stream: Arc<AccountStream>,
+}
+
+/// Lists offline folders in a mount ahead of time, so they can be browsed
+/// without internet.
+#[derive(Clone)]
+pub struct Preloader(Arc<AccountStream>);
+
+impl Preloader {
+    /// Each item once per mount; failures are retried on the next call.
+    pub async fn preload(&self, ids: &[astradrive_domain::DriveItemId]) {
+        for id in ids {
+            let done = self.0.preloaded.lock().is_ok_and(|p| p.contains(id));
+            if done {
+                continue;
+            }
+            if self.0.fs().preload(id).await.is_ok()
+                && let Ok(mut preloaded) = self.0.preloaded.lock()
+            {
+                preloaded.insert(id.clone());
+            }
+        }
+        self.0.wake_refresh();
+    }
+}
+
+impl StreamMount {
+    pub fn preloader(&self) -> Preloader {
+        Preloader(self.stream.clone())
+    }
+
+    /// Checks Drive for changes, and uploads what waits, without waiting for
+    /// the next round.
+    pub fn check_now(&self) {
+        self.stream.state.retry_now();
+        self.stream.wake_uploads();
+        self.stream.check.notify_one();
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.stream.account
+    }
+
+    pub fn health(&self) -> Health {
+        self.stream
+            .health
+            .lock()
+            .map_or_else(|_| Health::default(), |h| h.clone())
+    }
+
+    pub fn waiting(&self) -> Waiting {
+        self.stream.state.waiting()
+    }
+}
+
+impl Drop for StreamMount {
+    fn drop(&mut self) {
+        for task in &self.uploads {
+            task.abort();
+        }
+        self.refresh.abort();
+        self.index.abort();
+    }
+}
+
+/// Mounts `account`'s Drive at `mountpoint`, answering on the current Tokio
+/// runtime. Content written but not uploaded before (e.g. while offline, or
+/// before a restart) is shown again and uploaded.
+pub fn mount(
+    services: Arc<Services>,
+    cache: Arc<DiskBlockCache>,
+    account: Account,
+    mountpoint: &Path,
+    i18n: Localizer,
+    events: EventSink,
+) -> Result<StreamMount, String> {
+    let staging = open_staging(&account)
+        .map_err(|e| i18n.tr_args("error-storage", [("details", e.to_string().into())]))?;
+    clear_stale_mount(mountpoint);
+    let drive = IndexedDrive::new(
+        services.drive.clone(),
+        services.local.index.clone(),
+        account.id.clone(),
+    );
+    let stream = Arc::new(AccountStream {
+        drive,
+        services,
+        cache,
+        staging: Arc::new(staging),
+        account,
+        state: StreamState::new(StreamConfig::default()),
+        quota: Mutex::default(),
+        events,
+        i18n: i18n.clone(),
+        preloaded: Mutex::default(),
+        refresh: tokio::sync::Notify::new(),
+        uploads: Default::default(),
+        check: tokio::sync::Notify::new(),
+        health: Mutex::default(),
+    });
+    let pending = stream.fs().recover().map_err(|e| i18n.app_error(&e))?;
+    if pending > 0 {
+        (stream.events)(StreamEvent::Log(
+            i18n.tr_args("stream-pending", [("count", pending.into())]),
+        ));
+    }
+    let mount = astradrive_adapter_fuse::mount(
+        stream.clone(),
+        mountpoint,
+        tokio::runtime::Handle::current(),
+    )
+    .map_err(|e| {
+        i18n.tr_args(
+            "error-mount",
+            [
+                ("path", mountpoint.display().to_string().into()),
+                ("details", e.to_string().into()),
+            ],
+        )
+    })?;
+    // Apart, so a large file does not hold up small ones saved meanwhile.
+    let uploads = [(0, Uploads::Small), (1, Uploads::Large)].map(|(task, which)| {
+        let stream = stream.clone();
+        tokio::spawn(async move {
+            let mut waiting = false;
+            loop {
+                stream.upload_pending(which, &mut waiting).await;
+                // Whichever comes first: a file closed, or the periodic check.
+                let woken = stream.uploads[task].notified();
+                let _ = tokio::time::timeout(UPLOAD_CHECK_INTERVAL, woken).await;
+            }
+        })
+    });
+    let indexing = stream.clone();
+    let index = tokio::spawn(async move {
+        loop {
+            indexing.update_index().await;
+            let interval = indexing.services.local.get_settings().execute().map_or(
+                astradrive_domain::Settings::DEFAULT_POLL_INTERVAL_SECS,
+                |s| s.poll_interval_secs,
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(interval), indexing.check.notified())
+                .await;
+        }
+    });
+    let refreshing = stream.clone();
+    let refresh = tokio::spawn(async move {
+        loop {
+            refreshing.refresh.notified().await;
+            refreshing.refresh_listings().await;
+        }
+    });
+    Ok(StreamMount {
+        _mount: mount,
+        uploads,
+        refresh,
+        index,
+        stream,
+    })
+}
+
+/// The account's streamed files not uploaded yet. One folder per account:
+/// its pending files belong to its Drive.
+fn open_staging(account: &Account) -> Result<DiskStaging, PortError> {
+    let data =
+        astradrive_adapter_config::data_dir().ok_or_else(|| PortError::new("no data directory"))?;
+    DiskStaging::open(data.join("staging").join(account.id.as_str()))
+}
+
+/// How many files written here `account` has not uploaded yet, whether its
+/// Drive is mounted or not.
+pub(crate) fn waiting_uploads(account: &Account) -> Result<usize, PortError> {
+    let staged = open_staging(account)?.list()?;
+    Ok(staged.iter().filter(|f| !is_ignored(&f.name)).count())
+}
+
+/// After a crash the mount point is left dead ("Transport endpoint is not
+/// connected") and cannot be mounted again until it is unmounted.
+pub(crate) fn clear_stale_mount(mountpoint: &Path) {
+    let dead = matches!(std::fs::metadata(mountpoint), Err(e) if e.raw_os_error() == Some(107)); // ENOTCONN
+    if dead {
+        let _ = std::process::Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(mountpoint)
+            .status();
+    }
+}
+
+/// Whether a folder is empty (or missing), so a Drive can be mounted on it.
+pub fn is_empty_dir(path: &Path) -> bool {
+    std::fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+}

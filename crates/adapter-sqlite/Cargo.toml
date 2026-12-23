@@ -1,0 +1,18 @@
+[package]
+name = "astradrive-adapter-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+astradrive-application = { path = "../application" }
+astradrive-domain = { path = "../domain" }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

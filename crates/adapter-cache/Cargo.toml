@@ -1,0 +1,17 @@
+[package]
+name = "astradrive-adapter-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+astradrive-application = { path = "../application" }
+astradrive-domain = { path = "../domain" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

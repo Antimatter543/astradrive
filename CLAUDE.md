@@ -1,0 +1,52 @@
+# AstraDrive
+
+Google Drive as a mounted folder for Linux, in Rust: stream everything, keep chosen items offline, edit without internet. Began as NextGDrive 1.0.3 (GPL-3.0-or-later; keep the credit in the README and the About window). Dependencies must have GPL-3.0-compatible licenses.
+
+## Rules
+
+- **Never lose a change, never delete for good.** Deleting trashes in Drive; both sides changed → conflict copy; staged content is removed only after Drive reports the same MD5.
+- Code, comments and docs in English. No user-facing text in code: every message goes in all three `crates/i18n/locales/*/main.ftl` (a test compares their ids).
+- Dependencies point inward only: `domain` ← `application` ← adapters ← `composition` ← `cli`, `gui`. `domain` and `application` know nothing of Google, files, GTK or clap. Front-ends hold no logic.
+- `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings` and `cargo test` must be clean.
+
+## Crates
+
+| Crate | What |
+|---|---|
+| `domain` | Accounts, items, settings; `local_name`: Drive name → valid, unique file name |
+| `application` | `streaming/` (the virtual folder), `use_cases/`, `ports/` (traits the adapters implement) |
+| `adapter-google` | OAuth (PKCE, loopback) and Drive API v3 |
+| `adapter-fuse` | The FUSE filesystem; needs `fusermount3` |
+| `adapter-cache` | Downloaded blocks: `~/.cache/astradrive/blocks/<file>/<version>/<n>` |
+| `adapter-localfs` | `DiskStaging`: what waits to be uploaded, `~/.local/share/astradrive/staging/<account>/` |
+| `adapter-sqlite` | `DriveIndex`: the list of everything in Drive |
+| `adapter-config`, `adapter-keyring`, `adapter-dbus` | TOML settings, sign-in tokens, the session-bus service |
+| `composition` | Wires it together; `host.rs` is the long-running service, `stream.rs` one mount |
+| `cli`, `gui` | `astradrive` (clap builder API) and `astradrive-gui` (GTK 4, libadwaita) |
+
+`integrations/dolphin/` has the C++ plugins. They read the extended attributes `user.astradrive.{state,pinned,id}` that the mount serves.
+
+## How it works
+
+**One host per session.** Owning the D-Bus name `io.github.antimatter543.AstraDrive.Sync` means "I run in the background": normally the app, or `astradrive daemon`. Everything else asks it over D-Bus. It must unmount before exiting (`SyncHost::shutdown`), or the folder is left dead ("not connected", errno 107); `clear_stale_mount` repairs that after a crash.
+
+**Reading** (`streaming/mod.rs`). `StreamState` keeps a table of nodes and listings, always answered from memory or the index, and refreshed in the background. Same-name siblings are numbered, and each keeps its name.
+
+**Writing** (`streaming/write.rs`, `streaming/upload.rs`). Every write goes to staging first; closing the file marks it complete, and only complete files upload by themselves. New files wait for `new_file_quiet`, because programs save through temporary files renamed over the original. `next_step` looks at Drive before each upload. Things about Drive that are easy to get wrong:
+- Uploading into a trashed folder *succeeds*, and the file is unreachable. `usable_folder` checks the whole path first.
+- An upload whose answer was lost may have worked. New files carry an ID reserved beforehand, and edits remember the MD5 sent, so a retry never duplicates or conflicts with itself.
+- Resumable uploads continue from the `Range` Drive reports, in multiples of 256 KiB.
+
+**Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time.
+
+**Trash** (`streaming/trash_dir.rs`). File managers' `.Trash-<uid>` is emulated in memory: moving in trashes in Drive, moving out restores.
+
+**Locks.** `StreamState::details` before `table`, never after. Never call `table()` in an `if let`/`match` condition whose body locks again: the temporary lives until the end of the block, and it deadlocks.
+
+**GUI.** GTK stays on the main thread; work goes through `ctx::spawn`. A page's state is an `Rc` kept alive by its root widget (`keep_alive`), and closures hold only `Weak`. `home_page.rs` is the main screen. Icons and `data/style*.css` are embedded by `data/resources.gresource.xml`.
+
+## Trying it
+
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` isolate everything but the keyring. Write `sync_root` into the isolated `astradrive/settings.toml` before the first command, or it uses the real `~/GoogleDrive`. The tests marked `ignored` need FUSE, a session bus (with no AstraDrive running) and a keyring.
+
+If a mount hangs, `echo 1 > /sys/fs/fuse/connections/<minor>/abort`; the minor is in `/proc/self/mountinfo`.

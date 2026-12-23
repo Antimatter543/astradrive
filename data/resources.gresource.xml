@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Embedded in astradrive-gui. GtkApplication loads the style sheets and adds
+     `icons/` to the icon theme (no theme folder in between) by itself. -->
+<gresources>
+  <gresource prefix="/io/github/antimatter543/AstraDrive">
+    <file>style.css</file>
+    <file>style-dark.css</file>
+    <file alias="icons/scalable/apps/io.github.antimatter543.AstraDrive.svg">icons/app.svg</file>
+  </gresource>
+</gresources>

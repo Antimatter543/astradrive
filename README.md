@@ -1,0 +1,59 @@
+<p align="center"><img src="data/icons/app.svg" alt="" width="112"></p>
+<h1 align="center">AstraDrive</h1>
+<p align="center">Your Google Drive as a normal folder on Linux, including without internet.</p>
+
+AstraDrive does for Linux what Google Drive for desktop does for Windows:
+
+- **Your whole Drive in one folder** (`~/GoogleDrive/<email>`), My Drive and shared drives, for several accounts. Files download when you open them, so it takes almost no space.
+- **Available offline**: mark files, folders, or all of My Drive to keep them on the computer. You can edit them without internet; changes upload when you reconnect.
+- **Automatic both ways**: saving uploads the file, and changes made elsewhere show up within seconds.
+- **In your desktop**: a tray icon with the current status, and in Dolphin (KDE) status icons on files plus *Available Offline*, *Online Only* and *Open in Google Drive* in the right-click menu.
+- **A command line** for everything the app does: `astradrive --help`.
+
+It speaks English, Portuguese and Spanish.
+
+## How it treats your files
+
+- Nothing is ever deleted for good: deleting a file moves it to Google Drive's trash, where it stays for 30 days.
+- A file changed in two places is kept twice, never overwritten.
+- What you save is written to the computer's disk first, and is only removed from there once Google confirms it has the same content. It survives crashes, restarts and lost connections.
+- If a file's folder was deleted elsewhere while you were editing, the file goes to the nearest folder that still exists, and you are told.
+
+As with any sync tool, keep backups of what you cannot afford to lose.
+
+## Privacy
+
+AstraDrive talks only to Google. There is no server in between, no telemetry and no update check. Your sign-in is kept in the system keyring (KWallet, GNOME Keyring).
+
+## Install
+
+Needs Rust 1.92 or newer, FUSE 3, GTK 4.14 and libadwaita 1.5. On Ubuntu 24.04:
+
+```sh
+sudo apt install fuse3 libgtk-4-dev libadwaita-1-dev
+sudo apt install g++ make qtbase5-dev libkf5kio-dev   # for the Dolphin menu and icons
+scripts/install-user.sh                               # only for you, no root; --uninstall removes it
+```
+
+Then give it a Google client of your own (free, once):
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
+2. Set up the consent screen for external users and add yourself as a test user. While the app is in *Testing*, Google asks you to sign in again every 7 days; publishing it ends that.
+3. Create an OAuth client of type **Desktop app**, download its JSON and save it as `~/.config/astradrive/oauth-client.json`.
+
+Open AstraDrive and sign in. *Preferences* has *Start at Login*. The Dolphin additions show up after logging out and in again.
+
+## Limits
+
+- Google Docs, Sheets and Slides are links that open in the browser; they cannot be edited offline.
+- Renaming, moving, deleting and creating folders needs a connection. Editing files does not.
+- "Shared with me", Drive shortcuts and files their owner does not let you download are not shown.
+- The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
+
+## Credits
+
+AstraDrive began as [NextGDrive](https://github.com/diegofaraujo/nextgdrive) 1.0.3 by **Diego Araujo**. It was the launchpad for this project: the layered design, the sign-in, the streaming folder and the translations started there. AstraDrive has since gone its own way, with offline editing, a rewritten upload path, the Dolphin integration, a new interface, and no Mirror mode. If you want packages for your distribution or two-way mirroring, have a look at the original. Thank you, Diego.
+
+## License
+
+[GPL-3.0-or-later](LICENSE), like the original. Copyright © 2026 Diego Araujo and NextGDrive contributors; changes © 2026 AstraDrive contributors.

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AstraDrive
+Comment=Your Google Drive as a folder, with offline files
+Comment[pt_BR]=Seu Google Drive como uma pasta, com arquivos offline
+Comment[es]=Tu Google Drive como una carpeta, con archivos sin conexión
+Exec=astradrive-gui
+Icon=io.github.antimatter543.AstraDrive
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=Google;Drive;sync;cloud;offline;
+StartupNotify=true

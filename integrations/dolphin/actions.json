@@ -1,0 +1,8 @@
+{
+    "KPlugin": {
+        "Icon": "folder-cloud",
+        "MimeTypes": ["application/octet-stream", "inode/directory"],
+        "Name": "AstraDrive"
+    },
+    "MimeType": "application/octet-stream;inode/directory;"
+}

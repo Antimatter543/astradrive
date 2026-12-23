@@ -1,0 +1,17 @@
+[package]
+name = "astradrive-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fluent-templates = "0.15.1"
+jiff = "1.1.1"
+astradrive-application = { path = "../application" }
+astradrive-domain = { path = "../domain" }
+sys-locale = "0.3.2"
