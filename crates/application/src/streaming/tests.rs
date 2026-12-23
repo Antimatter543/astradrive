@@ -157,6 +157,32 @@ async fn sequential_reads_fetch_ahead_in_one_request() {
 }
 
 #[tokio::test]
+async fn what_follows_is_got_while_a_file_is_read_from_start_to_end() {
+    let w = world(Duration::from_secs(60));
+    let a = w.path(&["My Drive", "Docs", "a.txt"]).await;
+    let calls = || w.drive.range_calls.load(Ordering::Relaxed);
+
+    // Reading here and there says nothing about what comes next.
+    w.fs().read(a.attr.id, 16, 4).await.unwrap();
+    w.fs().read_ahead(a.attr.id, 16, 4).await;
+    w.fs().read(a.attr.id, 0, 4).await.unwrap();
+    w.fs().read_ahead(a.attr.id, 0, 4).await;
+    assert_eq!(calls(), 2);
+
+    // From the start on: block 1 comes before it is asked for.
+    w.fs().read(a.attr.id, 0, 8).await.unwrap();
+    assert_eq!(calls(), 2, "block 0 is still there");
+    w.fs().read_ahead(a.attr.id, 0, 8).await;
+    assert_eq!(calls(), 3);
+    assert_eq!(w.fs().read(a.attr.id, 8, 8).await.unwrap(), b"89abcdef");
+    assert_eq!(calls(), 3, "already there");
+
+    // Nothing comes after the end.
+    w.fs().read_ahead(a.attr.id, 16, 8).await;
+    assert_eq!(calls(), 3);
+}
+
+#[tokio::test]
 async fn reads_of_the_same_blocks_at_once_download_them_once() {
     let w = world(Duration::from_secs(60));
     let a = w.path(&["My Drive", "Docs", "a.txt"]).await;

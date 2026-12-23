@@ -46,6 +46,8 @@ pub trait StreamBackend: Send + Sync + 'static {
         offset: u64,
         size: u32,
     ) -> impl Future<Output = Result<Vec<u8>, StreamError>> + Send;
+    /// Called once such a read is answered, to get ready for the next one.
+    fn read_ahead(&self, id: NodeId, offset: u64, size: u32) -> impl Future<Output = ()> + Send;
     fn create(
         &self,
         dir: NodeId,
@@ -297,8 +299,9 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         self.spawn(|backend, _| async move {
             match backend.read(ino.0, offset, size).await {
                 Ok(data) => reply.data(&data),
-                Err(e) => reply.error(errno(&*backend, &e)),
+                Err(e) => return reply.error(errno(&*backend, &e)),
             }
+            backend.read_ahead(ino.0, offset, size).await;
         });
     }
 
@@ -720,6 +723,7 @@ mod tests {
             let end = (start + size as usize).min(data.len());
             Ok(data[start..end].to_vec())
         }
+        async fn read_ahead(&self, _: NodeId, _: u64, _: u32) {}
         async fn create(&self, _: NodeId, _: &str) -> Result<Entry, StreamError> {
             Err(StreamError::NotPermitted)
         }

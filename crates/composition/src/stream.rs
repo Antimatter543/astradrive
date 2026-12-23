@@ -350,6 +350,10 @@ impl StreamBackend for AccountStream {
         self.fs().read(id, offset, size).await
     }
 
+    async fn read_ahead(&self, id: NodeId, offset: u64, size: u32) {
+        self.fs().read_ahead(id, offset, size).await;
+    }
+
     async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
         let entry = self.fs().create(dir, name).await?;
         self.fs().hold(entry.attr.id);

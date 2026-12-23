@@ -277,8 +277,9 @@ struct Table {
     /// Bumped whenever listings are forgotten, so a background listing that
     /// started before a change here is not stored over it.
     epoch: u64,
-    /// Where the last read of each file ended, to recognize sequential reads.
-    read_ends: HashMap<NodeId, u64>,
+    /// What was last read of each file without a gap, to recognize sequential
+    /// reads.
+    runs: HashMap<NodeId, Range<u64>>,
     staged: HashMap<String, Staging>,
     /// Drive files being edited → their staging key.
     staged_by_drive: HashMap<DriveItemId, String>,
@@ -851,8 +852,17 @@ where
                 let end = offset.saturating_add(u64::from(size)).min(file_size);
                 let sequential = {
                     let mut table = self.state.table();
-                    let previous = table.read_ends.insert(node, end);
-                    previous == Some(offset) && offset > 0
+                    let run = table.runs.entry(node).or_default();
+                    // The kernel sends several requests at once, which may
+                    // swap places on the way here.
+                    let follows = offset.abs_diff(run.end) <= 2 * u64::from(size);
+                    if run.is_empty() || !follows {
+                        *run = offset..end;
+                        false
+                    } else {
+                        run.end = run.end.max(end);
+                        true
+                    }
                 };
                 let ahead = if sequential {
                     config.readahead_blocks.max(1)
@@ -865,6 +875,49 @@ where
             }
             Some(_) => Err(StreamError::IsDir),
             None => Err(StreamError::NotFound),
+        }
+    }
+
+    /// After a [`read`](Self::read) at `offset`: if the file is being read from
+    /// start to end, gets what comes next before it is asked for. Two requests'
+    /// worth, so one is on its way while the other arrives. Once per block.
+    pub async fn read_ahead(&self, node: NodeId, offset: u64, size: u32) {
+        let StreamConfig {
+            block_size,
+            readahead_blocks: ahead,
+            ..
+        } = self.state.config;
+        if offset % block_size >= u64::from(size) {
+            return;
+        }
+        let (id, size, version) = {
+            let table = self.state.table();
+            let run = table.runs.get(&node);
+            let long = run.is_some_and(|run| run.end - run.start >= ahead * block_size / 2);
+            match table.nodes.get(&node).map(|n| &n.content) {
+                Some(Content::File {
+                    id, size, version, ..
+                }) if long => (id.clone(), *size, version.clone()),
+                _ => return,
+            }
+        };
+        let next = offset / block_size + 1;
+        let blocks = next..(next + 2 * ahead).min(size.div_ceil(block_size));
+        for index in blocks {
+            let key = BlockKey {
+                file: id.clone(),
+                version: version.clone(),
+                index,
+            };
+            let len = (size - index * block_size).min(block_size);
+            if self.cache.contains(&key, len) {
+                continue;
+            }
+            if let Ok(_mine) = self.state.start_fetching(&id, index..index + ahead) {
+                // Should it fail, whoever reads it asks again.
+                let _ = self.fetch(&id, &version, index, size, ahead).await;
+                return;
+            }
         }
     }
 
