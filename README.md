@@ -24,7 +24,7 @@ As with any sync tool, keep backups of what you cannot afford to lose.
 
 ## Privacy
 
-AstraDrive talks only to Google. There is no server in between, no telemetry and no update check. Your sign-in is kept in the system keyring (KWallet, GNOME Keyring).
+AstraDrive talks only to Google. There is no server in between, no telemetry and no update check. Your sign-in is kept in the system keyring (KWallet, GNOME Keyring). Details: [PRIVACY.md](PRIVACY.md).
 
 ## Install
 
