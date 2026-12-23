@@ -213,7 +213,7 @@ where
         }
         let mut table = self.state.table();
         table.unplace(node);
-        table.invalidate(dir);
+        table.unlist_child(dir, node);
         // Same node: the kernel keeps the moved file's inode under its new name.
         put_local(&mut table, trash_files, new_name, node, trashed);
         Ok(())

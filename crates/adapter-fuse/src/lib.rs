@@ -2,12 +2,14 @@
 //! [`StreamBackend`], each answered from a task on the Tokio runtime so a slow
 //! download or upload never holds up other requests.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use astradrive_application::streaming::{
@@ -156,7 +158,12 @@ struct StreamFs<B> {
     backend: Arc<B>,
     runtime: tokio::runtime::Handle,
     owner: Owner,
+    listings: Listings,
 }
+
+/// What each open folder had in it when its listing began: read in several
+/// requests, it must not skip any because others are deleted meanwhile.
+type Listings = Arc<Mutex<HashMap<FileHandle, Arc<Vec<Entry>>>>>;
 
 impl<B: StreamBackend> StreamFs<B> {
     /// Runs `task` on the runtime; it answers the request itself.
@@ -455,19 +462,49 @@ impl<B: StreamBackend> Filesystem for StreamFs<B> {
         });
     }
 
+    fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let handle = FileHandle(OPENED.fetch_add(1, Ordering::Relaxed));
+        reply.opened(handle, FopenFlags::empty());
+    }
+
+    fn releasedir(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        fh: FileHandle,
+        _flags: OpenFlags,
+        reply: ReplyEmpty,
+    ) {
+        if let Ok(mut listings) = self.listings.lock() {
+            listings.remove(&fh);
+        }
+        reply.ok();
+    }
+
     fn readdir(
         &self,
         _req: &Request,
         ino: INodeNo,
-        _fh: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let listings = self.listings.clone();
         self.spawn(|backend, _| async move {
-            let entries = match backend.list(ino.0).await {
-                Ok(entries) => entries,
-                Err(e) => return reply.error(errno(&*backend, &e)),
+            let begun = listings.lock().ok().and_then(|l| l.get(&fh).cloned());
+            let entries = match begun.filter(|_| offset > 0) {
+                Some(entries) => entries,
+                None => match backend.list(ino.0).await {
+                    Ok(entries) => Arc::new(entries),
+                    Err(e) => return reply.error(errno(&*backend, &e)),
+                },
             };
+            if offset == 0
+                && let Ok(mut listings) = listings.lock()
+            {
+                listings.insert(fh, entries.clone());
+            }
             // "." and ".." first; offsets let the kernel resume a listing.
             let dots = [
                 (ino.0, FileType::Directory, "."),
@@ -535,6 +572,7 @@ pub fn mount<B: StreamBackend>(
             uid: owner.uid(),
             gid: owner.gid(),
         },
+        listings: Listings::default(),
     };
     let mut config = Config::default();
     config.mount_options = vec![
@@ -557,8 +595,9 @@ mod tests {
 
     const HELLO: NodeId = 2;
 
-    /// A folder with one file, `hello.txt`.
-    struct OneFile;
+    /// A folder with one file, `hello.txt`, and those named after numbers.
+    #[derive(Default)]
+    struct OneFile(Mutex<Vec<u64>>);
 
     impl OneFile {
         fn hello() -> Entry {
@@ -592,10 +631,23 @@ mod tests {
             }
         }
         async fn list(&self, _: NodeId) -> Result<Vec<Entry>, StreamError> {
-            Ok(vec![Self::hello()])
+            let more = self.0.lock().unwrap().clone().into_iter();
+            Ok(more
+                .map(|n| {
+                    let mut entry = Self::hello();
+                    entry.name = n.to_string();
+                    entry.attr.id = 100 + n;
+                    entry
+                })
+                .chain([Self::hello()])
+                .collect())
         }
         async fn lookup(&self, _: NodeId, name: &str) -> Result<Option<Entry>, StreamError> {
-            Ok((name == "hello.txt").then(Self::hello))
+            if name == "hello.txt" {
+                return Ok(Some(Self::hello()));
+            }
+            let known = |n: &u64| self.0.lock().unwrap().contains(n);
+            Ok(name.parse().ok().filter(known).map(|_| Self::hello()))
         }
         async fn read(&self, _: NodeId, offset: u64, size: u32) -> Result<Vec<u8>, StreamError> {
             let data = b"hello";
@@ -629,8 +681,9 @@ mod tests {
         async fn mkdir(&self, _: NodeId, _: &str) -> Result<Entry, StreamError> {
             Err(StreamError::NotPermitted)
         }
-        async fn unlink(&self, _: NodeId, _: &str) -> Result<(), StreamError> {
-            Err(StreamError::NotPermitted)
+        async fn unlink(&self, _: NodeId, name: &str) -> Result<(), StreamError> {
+            self.0.lock().unwrap().retain(|n| n.to_string() != name);
+            Ok(())
         }
         async fn rmdir(&self, _: NodeId, _: &str) -> Result<(), StreamError> {
             Err(StreamError::NotPermitted)
@@ -663,7 +716,12 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir_in(home).unwrap();
 
-        let mounted = mount(Arc::new(OneFile), dir.path(), runtime.handle().clone()).unwrap();
+        let mounted = mount(
+            Arc::new(OneFile::default()),
+            dir.path(),
+            runtime.handle().clone(),
+        )
+        .unwrap();
         assert!(is_mounted(dir.path()));
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -677,5 +735,26 @@ mod tests {
 
         drop(mounted);
         assert!(!is_mounted(dir.path()));
+    }
+
+    /// Needs FUSE (`fusermount3`).
+    #[test]
+    #[ignore = "needs FUSE; run with --ignored"]
+    fn a_folder_is_listed_whole_while_its_files_are_deleted() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let dir = tempfile::tempdir_in(home.unwrap()).unwrap();
+        let files = OneFile(Mutex::new((0..3000).collect()));
+        let _mounted = mount(Arc::new(files), dir.path(), runtime.handle().clone()).unwrap();
+
+        // As `rm -r` does: far more than fit in one answer.
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != "hello.txt" {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

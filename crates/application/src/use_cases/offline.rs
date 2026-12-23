@@ -128,12 +128,30 @@ where
 
     /// Every file under the account's offline items, at its current version.
     pub async fn files(&self, account: &Account) -> Result<Vec<OfflineFile>, AppError> {
-        Ok(self.status_and_files(account).await?.1)
+        let items = self.items(account).await?.into_iter();
+        let mut files: Vec<_> = items.flat_map(|(_, files)| files).collect();
+        let mut seen = HashSet::new();
+        files.retain(|f| seen.insert(f.id.clone()));
+        Ok(files)
     }
 
     /// Each offline item, with how much of it is cached.
     pub async fn status(&self, account: &Account) -> Result<Vec<OfflineItem>, AppError> {
-        Ok(self.status_and_files(account).await?.0)
+        let items = self.items(account).await?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let drives = self.drives(account).await?;
+        let mut my_drive = drives.iter().filter(|d| d.kind == DriveKind::MyDrive);
+        let my_drive = my_drive.next().map(|d| &d.root);
+        let status = |(item, files): (DriveItem, Vec<OfflineFile>)| OfflineItem {
+            whole_drive: my_drive == Some(&item.id),
+            files: files.len(),
+            bytes_total: files.iter().map(|f| f.size).sum(),
+            bytes_cached: files.iter().map(|f| self.cached_bytes(f)).sum(),
+            item,
+        };
+        Ok(items.into_iter().map(status).collect())
     }
 
     /// The files not (fully) downloaded yet, and how many bytes each lacks.
@@ -273,39 +291,21 @@ where
             .sum()
     }
 
-    async fn status_and_files(
+    /// The offline items, and the files in each.
+    async fn items(
         &self,
         account: &Account,
-    ) -> Result<(Vec<OfflineItem>, Vec<OfflineFile>), AppError> {
+    ) -> Result<Vec<(DriveItem, Vec<OfflineFile>)>, AppError> {
         let settings = self.settings.load().map_err(AppError::Storage)?;
-        let ids: Vec<DriveItemId> = settings.offline_items(&account.id).cloned().collect();
-        if ids.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let my_drive = self.drives(account).await?.into_iter();
-        let my_drive = my_drive
-            .filter(|d| d.kind == DriveKind::MyDrive)
-            .map(|d| d.root)
-            .next();
         let mut items = Vec::new();
-        let mut all = Vec::new();
-        let mut seen = HashSet::new();
-        for id in ids {
+        for id in settings.offline_items(&account.id) {
             // An item deleted in Drive since is just skipped.
-            let Some(item) = self.item(account, &id).await? else {
-                continue;
-            };
-            let files = self.files_under(account, &item).await?;
-            items.push(OfflineItem {
-                whole_drive: my_drive.as_ref() == Some(&item.id),
-                files: files.len(),
-                bytes_total: files.iter().map(|f| f.size).sum(),
-                bytes_cached: files.iter().map(|f| self.cached_bytes(f)).sum(),
-                item,
-            });
-            all.extend(files.into_iter().filter(|f| seen.insert(f.id.clone())));
+            if let Some(item) = self.item(account, id).await? {
+                let files = self.files_under(account, &item).await?;
+                items.push((item, files));
+            }
         }
-        Ok((items, all))
+        Ok(items)
     }
 
     async fn files_under(

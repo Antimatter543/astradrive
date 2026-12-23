@@ -344,6 +344,7 @@ impl StreamBackend for AccountStream {
     async fn create(&self, dir: NodeId, name: &str) -> Result<Entry, StreamError> {
         let entry = self.fs().create(dir, name).await?;
         self.fs().hold(entry.attr.id);
+        self.wake_uploads();
         Ok(entry)
     }
 
@@ -354,6 +355,7 @@ impl StreamBackend for AccountStream {
         if opened.is_err() {
             let _ = self.fs().release(id);
         }
+        self.wake_uploads();
         opened
     }
 
@@ -362,7 +364,9 @@ impl StreamBackend for AccountStream {
     }
 
     async fn set_len(&self, id: NodeId, len: u64) -> Result<(), StreamError> {
-        self.fs().set_len(id, len).await
+        self.fs().set_len(id, len).await?;
+        self.wake_uploads();
+        Ok(())
     }
 
     fn close_write(&self, id: NodeId) -> Result<(), StreamError> {
@@ -563,9 +567,13 @@ pub fn mount(
         tokio::spawn(async move {
             loop {
                 stream.upload_pending(which).await;
-                // Whichever comes first: a file closed, or the periodic check.
+                // Whichever comes first: a file opened or closed, or the
+                // periodic check.
                 let woken = stream.uploads[task].notified();
-                let _ = tokio::time::timeout(UPLOAD_CHECK_INTERVAL, woken).await;
+                match stream.state.may_upload() {
+                    true => drop(tokio::time::timeout(UPLOAD_CHECK_INTERVAL, woken).await),
+                    false => woken.await,
+                }
             }
         })
     });

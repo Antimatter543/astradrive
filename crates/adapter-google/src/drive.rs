@@ -736,6 +736,8 @@ impl DriveService for GoogleDrive {
                 header::RANGE,
                 format!("bytes={offset}-{}", offset + len - 1),
             )
+            // Compressed, it would be the whole file.
+            .header(header::ACCEPT_ENCODING, "identity")
             .send()
             .await
             .map_err(request_error)?;
@@ -747,7 +749,7 @@ impl DriveService for GoogleDrive {
             .await?
             .bytes()
             .await
-            .map_err(PortError::new)?;
+            .map_err(request_error)?;
         if ranged {
             return Ok(bytes.into());
         }

@@ -16,11 +16,16 @@ pub use drive::GoogleDrive;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Google compresses its answers only for clients that have "gzip" in here.
+const USER_AGENT: &str = concat!("AstraDrive/", env!("CARGO_PKG_VERSION"), " (gzip)");
+
 /// HTTP client shared by the adapters. Redirects are disabled, as required
 /// by OAuth token requests.
 pub fn http_client() -> oauth2::reqwest::Client {
     oauth2::reqwest::Client::builder()
         .redirect(oauth2::reqwest::redirect::Policy::none())
+        .user_agent(USER_AGENT)
+        .gzip(true)
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_user_timeout(SILENCE_TIMEOUT)
         .tcp_keepalive(SILENCE_TIMEOUT / 3)

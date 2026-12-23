@@ -180,7 +180,7 @@ where
                 ..Staging::new(file, 0)
             },
         );
-        table.invalidate(dir);
+        table.list_child(dir, name, id);
         let attr = table.attr(id).expect("just added");
         Ok(Entry {
             name: name.to_owned(),
@@ -410,7 +410,7 @@ where
                 modified: item.modified,
             },
         );
-        table.invalidate(dir);
+        table.list_child(dir, name, id);
         let attr = table.attr(id).expect("just added");
         Ok(Entry {
             name: name.to_owned(),
@@ -430,7 +430,7 @@ where
         let entry = self.lookup(dir, name).await?.ok_or(StreamError::NotFound)?;
         self.trash_node(entry.attr.id, &self.folder_of(dir)?)
             .await?;
-        self.state.table().invalidate(dir);
+        self.state.table().unlist_child(dir, entry.attr.id);
         Ok(())
     }
 
@@ -461,7 +461,7 @@ where
             Content::Root | Content::SharedDrives => return Err(StreamError::NotPermitted),
             _ => return Err(StreamError::NotDir),
         }
-        self.state.table().invalidate(dir);
+        self.state.table().unlist_child(dir, entry.attr.id);
         Ok(())
     }
 
@@ -614,6 +614,8 @@ where
         {
             let mut table = self.state.table();
             table.moved(from, to, &drive_id.to_string());
+            // It may get a number after its name there.
+            table.invalidate(new_dir);
         }
         if let Content::Staged(key) = &content {
             self.record(key, false, |file| file.name = name_in_drive)?;
@@ -655,9 +657,12 @@ where
         if existing {
             // Keeps its place among files of the same name.
             table.shown.insert(to.node, name.to_owned());
+            table.invalidate(to.dir);
             if let Some(staging) = table.staged.get_mut(key) {
                 staging.touch();
             }
+        } else {
+            table.list_child(to.dir, name, to.node);
         }
         Ok(())
     }
@@ -900,15 +905,15 @@ struct Place {
 }
 
 impl Table {
-    /// Shows a node, now the child `child`, in another folder.
+    /// Takes a node, now the child `child`, to another folder, where it is
+    /// still to be listed.
     fn moved(&mut self, from: Place, to: Place, child: &str) {
         if self.dir_of(from.node) == Some(from.dir) {
             self.unplace(from.node);
         }
         self.place(to.node, to.dir, child.to_owned());
         self.shown.remove(&to.node);
-        self.invalidate(from.dir);
-        self.invalidate(to.dir);
+        self.unlist_child(from.dir, from.node);
     }
 }
 

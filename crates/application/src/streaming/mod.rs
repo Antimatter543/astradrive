@@ -24,7 +24,8 @@ mod write;
 mod tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use astradrive_domain::local_name::{assign_names, google_doc_shortcut, is_ignored, local_name};
@@ -303,7 +304,7 @@ struct Table {
 struct Listing {
     at: Instant,
     /// By name.
-    children: Arc<[(String, NodeId)]>,
+    children: Arc<Vec<(String, NodeId)>>,
     /// Whether its subfolders were queued to be listed ahead.
     expanded: bool,
 }
@@ -452,6 +453,27 @@ impl Table {
         self.epoch += 1;
     }
 
+    /// Shows `node` as `name` in a folder, if it is listed, in place of
+    /// another of that name.
+    fn list_child(&mut self, dir: NodeId, name: &str, node: NodeId) {
+        self.epoch += 1;
+        self.shown.insert(node, name.to_owned());
+        if let Some(listing) = self.listings.get_mut(&dir) {
+            let children = Arc::make_mut(&mut listing.children);
+            match children.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
+                Ok(at) => children[at].1 = node,
+                Err(at) => children.insert(at, (name.to_owned(), node)),
+            }
+        }
+    }
+
+    fn unlist_child(&mut self, dir: NodeId, node: NodeId) {
+        self.epoch += 1;
+        if let Some(listing) = self.listings.get_mut(&dir) {
+            Arc::make_mut(&mut listing.children).retain(|(_, n)| *n != node);
+        }
+    }
+
     fn invalidate_all(&mut self) {
         self.listings.clear();
         self.epoch += 1;
@@ -474,7 +496,7 @@ impl Table {
     /// A folder's listing, even if stale (then queued to be refreshed). The
     /// first time it is shown, its subfolders not listed yet are queued, so
     /// they open at once.
-    fn shown_listing(&mut self, dir: NodeId, ttl: Duration) -> Option<Arc<[(String, NodeId)]>> {
+    fn shown_listing(&mut self, dir: NodeId, ttl: Duration) -> Option<Arc<Vec<(String, NodeId)>>> {
         let listing = self.listings.get_mut(&dir)?;
         let stale = listing.at.elapsed() >= ttl;
         let expand = !std::mem::replace(&mut listing.expanded, true);
@@ -496,6 +518,28 @@ impl Table {
     }
 }
 
+/// Blocks of a file being downloaded; locked until they are here.
+struct Fetching {
+    file: DriveItemId,
+    blocks: Range<u64>,
+    done: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Dropped once the blocks are here, or will not come.
+struct FetchClaim<'a> {
+    state: &'a StreamState,
+    _fetching: tokio::sync::OwnedMutexGuard<()>,
+    done: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for FetchClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut fetching) = self.state.fetching.lock() {
+            fetching.retain(|f| !Arc::ptr_eq(&f.done, &self.done));
+        }
+    }
+}
+
 /// What a mount remembers between requests. Shared by all of them.
 pub struct StreamState {
     config: StreamConfig,
@@ -506,6 +550,7 @@ pub struct StreamState {
     /// `table`. Taken before `table`, never after.
     details: Mutex<()>,
     offline_items: Mutex<status::OfflineItems>,
+    fetching: Mutex<Vec<Fetching>>,
 }
 
 impl StreamState {
@@ -528,6 +573,7 @@ impl StreamState {
             table: Mutex::new(table),
             details: Mutex::default(),
             offline_items: Mutex::default(),
+            fetching: Mutex::default(),
         }
     }
 
@@ -551,6 +597,39 @@ impl StreamState {
     /// Whether a program has a file open for writing.
     pub fn writing(&self) -> bool {
         !self.table().writers.is_empty()
+    }
+
+    /// Takes on downloading `blocks`; or, if another request is downloading
+    /// the first of them, what is locked until it is done.
+    fn start_fetching(
+        &self,
+        file: &DriveItemId,
+        blocks: Range<u64>,
+    ) -> Result<FetchClaim<'_>, Arc<tokio::sync::Mutex<()>>> {
+        let mut fetching = self.fetching.lock().unwrap_or_else(PoisonError::into_inner);
+        let covers = |f: &&Fetching| f.file == *file && f.blocks.contains(&blocks.start);
+        if let Some(other) = fetching.iter().find(covers) {
+            return Err(other.done.clone());
+        }
+        let done = Arc::new(tokio::sync::Mutex::new(()));
+        let claim = FetchClaim {
+            state: self,
+            _fetching: done.clone().try_lock_owned().expect("nobody else has it"),
+            done: done.clone(),
+        };
+        fetching.push(Fetching {
+            file: file.clone(),
+            blocks,
+            done,
+        });
+        Ok(claim)
+    }
+
+    /// Whether there is or may soon be something to upload.
+    pub fn may_upload(&self) -> bool {
+        let table = self.table();
+        let mut staged = table.staged.values();
+        !table.writers.is_empty() || staged.any(|s| s.dirty() && !is_ignored(&s.file.name))
     }
 
     /// What was written here and is not in Drive yet, leaving out files that
@@ -681,14 +760,14 @@ where
     }
 
     /// What is in a folder, apart from what is only on this computer.
-    async fn children(&self, dir: NodeId) -> Result<Arc<[(String, NodeId)]>, StreamError> {
+    async fn children(&self, dir: NodeId) -> Result<Arc<Vec<(String, NodeId)>>, StreamError> {
         let ttl = self.state.config.listing_ttl;
         let shown = {
             let mut table = self.state.table();
             if matches!(table.content(dir), Some(Content::Local(_))) {
                 drop(table);
                 self.forget_restored(dir);
-                return Ok(Arc::new([]));
+                return Ok(Arc::default());
             }
             (table.shown_listing(dir, ttl), table.epoch)
         };
@@ -787,15 +866,26 @@ where
             };
             let len = (file_size - start).min(block_size);
             let part = offset.max(start) - start..end.min(start + block_size) - start;
-            let cached = self.cache.read(&key, len, part.clone());
-            if let Some(data) = cached.map_err(AppError::Storage)? {
-                out.extend(data);
-                continue;
+            loop {
+                let cached = self.cache.read(&key, len, part.clone());
+                if let Some(data) = cached.map_err(AppError::Storage)? {
+                    out.extend(data);
+                    break;
+                }
+                // The kernel reads ahead, with several requests at once.
+                let _mine = match self.state.start_fetching(id, index..index + ahead) {
+                    Ok(mine) => mine,
+                    Err(other) => {
+                        let _done = other.lock().await;
+                        continue;
+                    }
+                };
+                let block = self.fetch(id, version, index, file_size, ahead).await?;
+                let part = usize::try_from(part.start).unwrap_or(0)
+                    ..usize::try_from(part.end).unwrap_or(0);
+                out.extend_from_slice(&block[part]);
+                break;
             }
-            let block = self.fetch(id, version, index, file_size, ahead).await?;
-            let part =
-                usize::try_from(part.start).unwrap_or(0)..usize::try_from(part.end).unwrap_or(0);
-            out.extend_from_slice(&block[part]);
         }
         Ok(out)
     }

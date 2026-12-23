@@ -157,6 +157,30 @@ async fn sequential_reads_fetch_ahead_in_one_request() {
 }
 
 #[tokio::test]
+async fn reads_of_the_same_blocks_at_once_download_them_once() {
+    let w = world(Duration::from_secs(60));
+    let a = w.path(&["My Drive", "Docs", "a.txt"]).await;
+    w.fs().read(a.attr.id, 0, 4).await.unwrap();
+    let before = w.drive.range_calls.load(Ordering::Relaxed);
+    w.drive.jitter.store(7, Ordering::Relaxed);
+
+    // As the kernel does while a file is read from start to end: the first
+    // of these fetches blocks 1 and 2.
+    let fs = w.fs();
+    let (one, two, three) = tokio::join!(
+        fs.read(a.attr.id, 4, 8),
+        fs.read(a.attr.id, 12, 4),
+        fs.read(a.attr.id, 16, 4),
+    );
+
+    assert_eq!(one.unwrap(), b"456789ab");
+    assert_eq!(two.unwrap(), b"cdef");
+    assert_eq!(three.unwrap(), b"ghij");
+    assert_eq!(w.drive.range_calls.load(Ordering::Relaxed), before + 1);
+    assert!(w.state.fetching.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn new_versions_never_get_stale_blocks() {
     let w = world(Duration::ZERO);
     let a = w.path(&["My Drive", "Docs", "a.txt"]).await;

@@ -915,3 +915,37 @@ async fn it_shows_whether_anything_in_the_index_changed() {
         .await;
     assert!(changed());
 }
+
+#[tokio::test]
+async fn a_folder_changed_here_shows_the_same_once_listed_again() {
+    let w = world(Duration::from_secs(60));
+    w.update().await.unwrap();
+    let docs = w.path(&["My Drive", "Docs"]).await.attr.id;
+    let fs = w.fs();
+    let sub = fs.mkdir(docs, "Sub").await.unwrap().attr.id;
+    fs.list(docs).await.unwrap();
+    fs.list(sub).await.unwrap();
+
+    for step in 0..9 {
+        match step {
+            0 => drop(fs.create(docs, "new.txt").await.unwrap()),
+            1 => drop(fs.mkdir(docs, "Aaa").await.unwrap()),
+            2 => fs.rename(docs, "new.txt", docs, "zz.txt").await.unwrap(),
+            3 => fs.rename(docs, "zz.txt", sub, "new.txt").await.unwrap(),
+            4 => fs.rename(docs, "a.txt", docs, "b.txt").await.unwrap(),
+            // Over another one.
+            5 => fs.rename(sub, "new.txt", docs, "b.txt").await.unwrap(),
+            6 => fs.rename(docs, "b.txt", sub, "b.txt").await.unwrap(),
+            7 => fs.rmdir(docs, "Aaa").await.unwrap(),
+            _ => fs.unlink(sub, "b.txt").await.unwrap(),
+        }
+        let now = [fs.list(docs).await.unwrap(), fs.list(sub).await.unwrap()];
+        w.state.table().invalidate_all();
+        let again = [fs.list(docs).await.unwrap(), fs.list(sub).await.unwrap()];
+        for (now, again) in now.iter().zip(&again) {
+            assert_eq!(names(now), names(again), "step {step}");
+            let ids = |all: &[Entry]| all.iter().map(|e| e.attr.id).collect::<Vec<_>>();
+            assert_eq!(ids(now), ids(again), "step {step}");
+        }
+    }
+}
