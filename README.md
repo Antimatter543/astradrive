@@ -105,6 +105,24 @@ scripts/package.sh                                    # or this: makes the .deb,
 - Files copied in keep their dates; folders do not, and changing only the date of a file already in Drive (`touch`) does nothing. Permissions and owners are not kept.
 - The Dolphin additions are for KDE Frameworks 5 (Plasma 5.27).
 
+## Compared with others
+
+| | AstraDrive | [NextGDrive](https://github.com/diegofaraujo/nextgdrive) | [Insync](https://www.insynchq.com/) | [rclone](https://rclone.org/drive/) | [KIO GDrive](https://community.kde.org/KIO_GDrive) |
+|---|---|---|---|---|---|
+| **Price** | Free | Free | $49.99 per account, once | Free | Free |
+| **Open source** | Yes | Yes | No | Yes | Yes |
+| **Whole Drive as a folder, files download when opened** | Yes | Yes | Synced folders instead | Yes, with `mount` | Only in KDE apps |
+| **Edit without internet** | Yes, files kept offline | In Mirror mode | Yes, synced files | In a synced copy, not a mount | No |
+| **Two-way mirror of ordinary files** | No ([why](#questions)) | Yes | Yes | Yes, with `bisync`, when you run or schedule it | No |
+| **App** | Yes | Yes | Yes | Command line first | Part of Dolphin |
+| **Menu and status icons in the file manager** | Dolphin on Plasma 5 | No | Dolphin, Nautilus, Nemo, Caja, Thunar | No | Menu only |
+| **Works without your own Google client** | No, you make a free one | Yes, with a warning and limited users | Yes | Not for long: the shared one is being retired | No, Google blocks KDE's |
+| **Other clouds** | No | No | OneDrive, Dropbox | Dozens | No |
+| **Packages** | `.deb` | `.deb`, `.rpm`, Flatpak, AppImage | Many distributions | Almost everywhere | In most distributions |
+| **Track record** | New | New | Years | Years | Years |
+
+Checked on 23 December 2026, mostly on each project's own pages; tell us if something is wrong. In short: **Insync** for paid support or several clouds, **rclone** for servers and scripts, **NextGDrive** for a mirror or other packages, and **AstraDrive** for all of your Drive in one folder with offline editing. More clients and details: [Google Drive clients for Linux compared](https://astraedus.dev/blog/google-drive-linux-clients-compared-2026/).
+
 ## Questions
 
 **Is there a Mirror mode?** No, and you hardly need one: turn on *Available Offline* → *Keep All of My Drive Offline*. As with a mirror, everything is on your disk, works without internet and syncs both ways. The difference is how it is stored: a mirror is a folder of ordinary files, while AstraDrive keeps its own copy and shows it as a folder while it runs.
@@ -126,7 +144,7 @@ Empty does not mean deleted: the files come back when AstraDrive starts, and edi
 
 **Is it made by Google?** No. It is an independent project that uses Google's public Drive API.
 
-More: [Google Drive clients for Linux compared](https://astraedus.dev/blog/google-drive-linux-clients-compared-2026/) · [Google Drive API gotchas](https://astraedus.dev/blog/google-drive-api-gotchas/)
+More: [Google Drive API gotchas](https://astraedus.dev/blog/google-drive-api-gotchas/)
 
 ## Credits
 
