@@ -1,5 +1,7 @@
-//! The index of streamed Drives, in an SQLite database.
+//! The index of streamed Drives and what happened in them, in an SQLite
+//! database.
 
+mod activity;
 mod drive_index;
 
 use std::time::{Duration, SystemTime};

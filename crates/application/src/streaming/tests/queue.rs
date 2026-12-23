@@ -467,7 +467,8 @@ async fn mix(seed: u64, elsewhere: bool) {
                     let lost = usize::from(pick(4) == 0);
                     w.fake().lose_answers.store(lost, Ordering::Relaxed);
                     let changes = SendChanges::new(&w.tokens, &w.drive, &w.state);
-                    if let Some(Ok(undone)) = changes.next(&w.account).await {
+                    if let Some(Ok(sent)) = changes.next(&w.account).await {
+                        let undone = sent.undone;
                         assert!(elsewhere || undone.is_empty(), "seed {seed}: {undone:?}");
                     }
                     w.fs().upload_pending(Uploads::All).await;
@@ -978,7 +979,7 @@ async fn a_folder_is_not_removed_before_what_went_through_it_arrived() {
     let changes = SendChanges::new(&w.tokens, &w.drive, &w.state);
     let (one, two) = tokio::join!(changes.next(&w.account), changes.next(&w.account));
 
-    assert_eq!(one.unwrap().unwrap().len(), 0);
+    assert_eq!(one.unwrap().unwrap().undone.len(), 0);
     assert!(two.is_none(), "sent before the file arrived there");
     w.fake().jitter.store(0, Ordering::Relaxed);
     assert_eq!(w.finish().await, [""; 0]);

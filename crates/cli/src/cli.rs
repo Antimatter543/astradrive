@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
+use astradrive_application::ports::Keep;
 use astradrive_i18n::Localizer;
+use clap::builder::PossibleValuesParser;
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
 
 pub enum Command {
@@ -13,6 +15,7 @@ pub enum Command {
     Config(ConfigCommand),
     Sync,
     Trash(TrashCommand),
+    Activity(ActivityCommand),
     Offline(OfflineCommand),
     Cache(CacheCommand),
 }
@@ -32,6 +35,11 @@ pub enum OfflineCommand {
 pub enum TrashCommand {
     List { email: String },
     Restore { email: String, id: String },
+}
+
+pub enum ActivityCommand {
+    Show { email: Option<String> },
+    Resolve { id: String, keep: Keep },
 }
 
 pub enum AccountCommand {
@@ -166,6 +174,33 @@ fn command(i18n: &Localizer) -> clap::Command {
                 )
         })
         .subcommand(
+            group("activity", "cli-activity-about")
+                .subcommand(
+                    clap::Command::new("show")
+                        .about(i18n.tr("cli-activity-show-about"))
+                        .arg(email("cli-account-status-email").required(false)),
+                )
+                .subcommand(
+                    clap::Command::new("resolve")
+                        .about(i18n.tr("cli-activity-resolve-about"))
+                        .arg(
+                            Arg::new("id")
+                                .value_name("ID")
+                                .required(true)
+                                .help(i18n.tr("cli-activity-id")),
+                        )
+                        .arg(
+                            Arg::new("keep")
+                                .long("keep")
+                                .value_name("VERSION")
+                                .required(true)
+                                .hide_possible_values(true)
+                                .value_parser(PossibleValuesParser::new(["mine", "drive", "both"]))
+                                .help(i18n.tr("cli-activity-keep")),
+                        ),
+                ),
+        )
+        .subcommand(
             group("trash", "cli-trash-about")
                 .subcommand(
                     clap::Command::new("list")
@@ -284,6 +319,20 @@ fn from_matches(matches: &ArgMatches) -> Command {
             },
             _ => no_subcommand(),
         }),
+        Some(("activity", m)) => Command::Activity(match m.subcommand() {
+            Some(("show", m)) => ActivityCommand::Show {
+                email: m.get_one::<String>("email").cloned(),
+            },
+            Some(("resolve", m)) => ActivityCommand::Resolve {
+                id: string(m, "id"),
+                keep: match string(m, "keep").as_str() {
+                    "mine" => Keep::Mine,
+                    "drive" => Keep::Drives,
+                    _ => Keep::Both,
+                },
+            },
+            _ => no_subcommand(),
+        }),
         Some(("trash", m)) => Command::Trash(match m.subcommand() {
             Some(("list", m)) => TrashCommand::List {
                 email: string(m, "email"),
@@ -344,6 +393,10 @@ mod tests {
         assert!(matches!(
             parse_args(&["trash", "restore", "ana@x.com", "abc"]),
             Command::Trash(TrashCommand::Restore { id, .. }) if id == "abc"
+        ));
+        assert!(matches!(
+            parse_args(&["activity", "resolve", "7", "--keep", "drive"]),
+            Command::Activity(ActivityCommand::Resolve { id, keep: Keep::Drives }) if id == "7"
         ));
         assert!(matches!(
             parse_args(&["config", "sync-root", "/data"]),

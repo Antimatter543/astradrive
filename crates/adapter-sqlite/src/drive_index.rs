@@ -99,7 +99,9 @@ impl SqliteDriveIndex {
         writer
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(PortError::new)?;
-        writer.execute_batch(SCHEMA).map_err(PortError::new)?;
+        for schema in [SCHEMA, crate::activity::SCHEMA] {
+            writer.execute_batch(schema).map_err(PortError::new)?;
+        }
         let reader = Connection::open(path).map_err(PortError::new)?;
         Ok(Self {
             reader: Mutex::new(reader),
@@ -107,7 +109,10 @@ impl SqliteDriveIndex {
         })
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, PortError> {
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, PortError> {
         let connection = self
             .reader
             .lock()
@@ -115,7 +120,7 @@ impl SqliteDriveIndex {
         f(&connection).map_err(PortError::new)
     }
 
-    fn write<T>(
+    pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, PortError> {
@@ -606,10 +611,12 @@ impl DriveIndex for SqliteDriveIndex {
     fn forget(&self, account: &AccountId) -> Result<(), PortError> {
         self.write(|tx| {
             delete_account(&tx, account.as_str())?;
-            tx.execute(
-                "DELETE FROM index_local_names WHERE account_id = ?1",
-                params![account.as_str()],
-            )?;
+            for table in ["index_local_names", "activity"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE account_id = ?1"),
+                    params![account.as_str()],
+                )?;
+            }
             tx.commit()
         })
     }

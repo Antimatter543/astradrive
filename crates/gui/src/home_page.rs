@@ -249,6 +249,7 @@ struct AccountCard {
     email: gtk::Label,
     storage: gtk::ProgressBar,
     quota: gtk::Label,
+    activity: adw::ActionRow,
     offline: adw::ActionRow,
 }
 
@@ -272,6 +273,11 @@ impl HomePage {
                         loaded = Instant::now();
                         for card in page.cards.borrow().iter() {
                             page.load_offline(card);
+                        }
+                    }
+                    if page.stack.is_mapped() {
+                        for card in page.cards.borrow().iter() {
+                            page.load_activity(card);
                         }
                     }
                     downloading = current.downloading;
@@ -309,6 +315,7 @@ impl HomePage {
         }
         for card in self.cards.borrow().iter() {
             self.load_quota(card);
+            self.load_activity(card);
             self.load_offline(card);
         }
         self.stack
@@ -390,6 +397,12 @@ impl HomePage {
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             row
         };
+        let activity = row(
+            "document-open-recent-symbolic",
+            "gui-activity",
+            "gui-activity-subtitle",
+        );
+        activity.set_use_markup(false);
         let offline = row(
             "folder-download-symbolic",
             "gui-offline",
@@ -407,6 +420,7 @@ impl HomePage {
                 .child(&header)
                 .build(),
         );
+        root.append(&activity);
         root.append(&offline);
         root.append(&trash);
 
@@ -418,6 +432,7 @@ impl HomePage {
             email,
             storage,
             quota,
+            activity,
             offline,
         });
         card.show_name(account.display_name.as_deref());
@@ -430,6 +445,9 @@ impl HomePage {
                 }
             });
         };
+        on_activated(&card.activity, |page, account| {
+            page.ctx.show_activity(account.email.as_str());
+        });
         on_activated(&card.offline, |page, account| {
             if let Some(dir) = page.account_dir(&account) {
                 page.ctx.push(&offline_page::build(&page.ctx, account, dir));
@@ -516,6 +534,41 @@ impl HomePage {
                 }
             },
         );
+    }
+
+    /// Says on the card what happened last, or what waits for the user.
+    fn load_activity(&self, card: &Rc<AccountCard>) {
+        let services = self.ctx.services.clone();
+        let (account, i18n) = (card.account.clone(), self.ctx.i18n.clone());
+        let card = Rc::downgrade(card);
+        let read = async move {
+            let read = tokio::task::spawn_blocking(move || {
+                let activities = services.activities();
+                let conflicts = activities.conflicts(&account).ok()?.len();
+                Some((conflicts, activities.recent(&account, 1).ok()?.pop()))
+            });
+            read.await.ok().flatten()
+        };
+        spawn(read, move |read| {
+            let (Some(card), Some((conflicts, last))) = (card.upgrade(), read) else {
+                return;
+            };
+            card.activity.set_subtitle(&match last {
+                _ if conflicts > 0 => {
+                    i18n.tr_args("activity-conflicts", [("count", conflicts.into())])
+                }
+                Some(line) => {
+                    let what = i18n.happened(&line.activity.happened);
+                    format!("{} · {what}", i18n.line_name(&line))
+                }
+                None => i18n.tr("gui-activity-subtitle"),
+            });
+            if conflicts > 0 {
+                card.activity.add_css_class("attention");
+            } else {
+                card.activity.remove_css_class("attention");
+            }
+        });
     }
 
     /// Says on the card how much is kept offline.

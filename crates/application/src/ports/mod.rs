@@ -1,4 +1,5 @@
 mod account_repository;
+mod activity;
 mod auth;
 mod block_cache;
 mod credentials;
@@ -9,6 +10,7 @@ mod settings;
 mod staging;
 
 pub use account_repository::AccountRepository;
+pub use activity::{Activity, ActivityLog, Happened, Keep, Place, What};
 pub use auth::{
     AccessGrant, AccessToken, Authenticator, AuthorizedTokens, PendingAuthorization, RefreshToken,
 };

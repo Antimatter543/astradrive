@@ -30,9 +30,28 @@ pub struct HostStatus {
     pub errors: Vec<(String, String)>,
 }
 
+pub const UPLOAD_SENDING: &str = "sending";
+pub const UPLOAD_WAITING: &str = "waiting";
+pub const UPLOAD_FAILED: &str = "failed";
+
+/// A file saved here that is not in Drive yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct Upload {
+    /// Email.
+    pub account: String,
+    pub name: String,
+    /// One of the `UPLOAD_*` constants.
+    pub state: String,
+    /// Bytes sent, and in all.
+    pub sent: u64,
+    pub size: u64,
+}
+
 /// Implemented by the process running background sync.
 pub trait HostControl: Send + Sync + 'static {
     fn status(&self) -> HostStatus;
+    /// The first of them, those being sent before the others.
+    fn uploads(&self) -> Vec<Upload>;
     fn sync_now(&self);
 }
 
@@ -42,6 +61,10 @@ struct Service(Arc<dyn HostControl>);
 impl Service {
     fn status(&self) -> HostStatus {
         self.0.status()
+    }
+
+    fn uploads(&self) -> Vec<Upload> {
+        self.0.uploads()
     }
 
     fn sync_now(&self) {
@@ -83,6 +106,7 @@ pub async fn serve(control: Arc<dyn HostControl>) -> Result<zbus::Connection, Se
 )]
 trait Sync1 {
     fn status(&self) -> zbus::Result<HostStatus>;
+    fn uploads(&self) -> zbus::Result<Vec<Upload>>;
     fn sync_now(&self) -> zbus::Result<()>;
 }
 
@@ -103,6 +127,10 @@ impl Client {
 
     pub async fn status(&self) -> zbus::Result<HostStatus> {
         self.0.status().await
+    }
+
+    pub async fn uploads(&self) -> zbus::Result<Vec<Upload>> {
+        self.0.uploads().await
     }
 
     pub async fn sync_now(&self) -> zbus::Result<()> {
@@ -128,6 +156,15 @@ mod tests {
                 ..HostStatus::default()
             }
         }
+        fn uploads(&self) -> Vec<Upload> {
+            vec![Upload {
+                account: "bob@x.com".into(),
+                name: "film.mp4".into(),
+                state: UPLOAD_SENDING.into(),
+                sent: 1,
+                size: 1 << 40,
+            }]
+        }
         fn sync_now(&self) {
             self.0.lock().unwrap().push("sync_now");
         }
@@ -147,6 +184,7 @@ mod tests {
 
         let client = Client::connect().await.expect("service is running");
         assert_eq!(client.status().await.unwrap(), recorder.status());
+        assert_eq!(client.uploads().await.unwrap(), recorder.uploads());
         client.sync_now().await.unwrap();
         assert_eq!(*recorder.0.lock().unwrap(), ["sync_now"]);
     }

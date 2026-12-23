@@ -3,8 +3,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 use astradrive_application::AppError;
+use astradrive_application::ports::{Happened, Keep, Place, What};
+use astradrive_application::use_cases::Line;
 use astradrive_domain::{DomainError, StorageQuota};
 pub use fluent_templates::fluent_bundle::FluentValue;
 use fluent_templates::{LanguageIdentifier, Loader, langid};
@@ -102,6 +105,7 @@ impl Localizer {
                 "error-invalid-sync-root",
                 [("path", path.display().to_string().into())],
             ),
+            AppError::ChangedAgain => self.tr("error-changed-again"),
             AppError::Storage(e) => details("error-storage", e),
             AppError::Auth(e) => details("error-auth", e),
             AppError::Credentials(e) => details("error-credentials", e),
@@ -145,15 +149,65 @@ impl Localizer {
 
     /// Local date and time, in the format the translation chooses (`date-format`,
     /// strftime syntax).
-    pub fn date_time(&self, time: std::time::SystemTime) -> String {
-        let format = self.tr("date-format");
-        jiff::Timestamp::try_from(time)
-            .map(|t| {
-                t.to_zoned_datetime(jiff::tz::TimeZone::system())
-                    .strftime(&format)
-                    .to_string()
-            })
-            .unwrap_or_default()
+    pub fn date_time(&self, time: SystemTime) -> String {
+        self.formatted(time, "date-format")
+    }
+
+    pub fn time(&self, time: SystemTime) -> String {
+        self.formatted(time, "time-format")
+    }
+
+    /// "Today", "Yesterday", or the date.
+    pub fn day(&self, time: SystemTime) -> String {
+        let today = jiff::ZonedDateTime::now().date();
+        match local(time).map(|t| t.date()) {
+            Some(day) if day == today => self.tr("activity-today"),
+            Some(day) if today.yesterday().is_ok_and(|y| y == day) => self.tr("activity-yesterday"),
+            _ => self.formatted(time, "day-format"),
+        }
+    }
+
+    fn formatted(&self, time: SystemTime, format: &str) -> String {
+        let time = local(time).map(|t| t.strftime(&self.tr(format)).to_string());
+        time.unwrap_or_default()
+    }
+
+    /// What happened to a file or folder, without its name.
+    pub fn happened(&self, happened: &Happened) -> String {
+        let here = happened.place == Place::Here;
+        self.tr(match &happened.what {
+            What::Refused(why) => {
+                return self.tr_args("activity-refused", [("details", why.into())]);
+            }
+            What::Added if !here => "activity-drive-added",
+            What::Added if happened.is_folder => "activity-created",
+            What::Added => "activity-added",
+            What::Edited if here => "activity-edited",
+            What::Edited => "activity-drive-edited",
+            What::Renamed if here => "activity-renamed",
+            What::Renamed => "activity-drive-renamed",
+            What::Moved if here => "activity-moved",
+            What::Moved => "activity-drive-moved",
+            What::Deleted if here => "activity-deleted",
+            What::Deleted => "activity-drive-deleted",
+            What::Restored => "activity-restored",
+            What::SavedElsewhere => "activity-saved-elsewhere",
+            What::Conflict { kept, .. } => match kept {
+                Some(Keep::Mine) => "activity-kept-mine",
+                Some(Keep::Drives) => "activity-kept-drives",
+                Some(Keep::Both) | None => "activity-kept-both",
+            },
+        })
+    }
+
+    /// The name of what a line is about, and how many more there are.
+    pub fn line_name(&self, line: &Line) -> String {
+        let name = line.activity.happened.name.clone();
+        if line.others == 0 {
+            return name;
+        }
+        let args = [("name", name.into()), ("count", line.others.into())];
+        self.tr_args("activity-others", args)
     }
 
     /// User-facing message for a domain error.
@@ -164,6 +218,11 @@ impl Localizer {
             }
         }
     }
+}
+
+fn local(time: SystemTime) -> Option<jiff::ZonedDateTime> {
+    let time = jiff::Timestamp::try_from(time).ok()?;
+    Some(time.to_zoned_datetime(jiff::tz::TimeZone::system()))
 }
 
 #[cfg(test)]
@@ -211,6 +270,17 @@ mod tests {
         assert_eq!(pt.len(), "20/10/2025 19:40".len(), "{pt}");
         assert!(pt.contains("/2025"), "{pt}");
         assert!(en.starts_with("2025-10-"), "{en}");
+    }
+
+    #[test]
+    fn names_the_last_two_days() {
+        let i18n = Localizer::new("en-US");
+        let now = SystemTime::now();
+        let ago = |hours: u64| now - std::time::Duration::from_secs(hours * 3600);
+        assert_eq!(i18n.day(now), "Today");
+        assert_eq!(i18n.time(now).len(), "19:40".len());
+        assert!(["Yesterday", "Today"].contains(&i18n.day(ago(23)).as_str()));
+        assert_eq!(i18n.day(ago(72)).len(), "2025-10-20".len());
     }
 
     #[test]

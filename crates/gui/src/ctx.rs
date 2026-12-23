@@ -16,6 +16,8 @@ use astradrive_i18n::Localizer;
 use gtk::glib;
 use tokio::sync::watch;
 
+use crate::activity_page;
+
 pub struct Ctx {
     pub i18n: Localizer,
     pub services: Arc<Services>,
@@ -46,6 +48,21 @@ impl Ctx {
     pub fn push(&self, page: &adw::NavigationPage) {
         if let Some(nav) = self.nav.upgrade() {
             nav.push(page);
+        }
+    }
+
+    /// Opens an account's activity, unless activity is what is shown.
+    pub fn show_activity(self: &Rc<Self>, email: &str) {
+        let Some(nav) = self.nav.upgrade() else {
+            return;
+        };
+        let shown = nav.visible_page().and_then(|page| page.tag());
+        let accounts = self.services.local.list_accounts().unwrap_or_default();
+        let mut accounts = accounts.into_iter();
+        if shown.as_deref() != Some(activity_page::TAG)
+            && let Some(account) = accounts.find(|a| a.email.as_str() == email)
+        {
+            nav.push(&activity_page::build(self, account));
         }
     }
 

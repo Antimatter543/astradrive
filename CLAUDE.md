@@ -50,6 +50,8 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 
 **Offline** (`use_cases/offline.rs`, `host.rs`). Pinned files are the same cache blocks, never evicted. The host downloads what is missing, several files at a time, and looks again only once the offline items or the index changed (or an hour passed).
 
+**Activity** (`ports/activity.rs`, `use_cases/activity.rs`). What was done here is recorded when Drive has it (`Sent`, `UploadOutcome::done`), and what was done elsewhere when the change feed tells of it (`IndexUpdate::elsewhere`, minus `Pending::is_ours`). It is kept in the index's SQLite file, which the app reads directly; uploads in progress come from the host over D-Bus (`Uploads`). A conflict stays listed until the user decides. Keeping this computer's version uploads it as a new version of the original file, so links and sharing stay, and only then trashes the copy; nothing is decided if either file is no longer as shown.
+
 **Trash** (`streaming/trash_dir.rs`). File managers' `.Trash-<uid>` is emulated in memory: moving in trashes in Drive, moving out restores.
 
 **Locks.** `StreamState::details` before `table`, never after. Never call `table()` in an `if let`/`match` condition whose body locks again: the temporary lives until the end of the block, and it deadlocks.
@@ -57,6 +59,10 @@ Google Drive as a mounted folder for Linux, in Rust: stream everything, keep cho
 **Blocking.** Hashing and syncing a large file takes seconds: in the mount it goes through `spawn_blocking`, in an upload it yields after each block.
 
 **GUI.** GTK stays on the main thread; work goes through `ctx::spawn`. A page's state is an `Rc` kept alive by its root widget (`keep_alive`), and closures hold only `Weak`. Text with names or errors in it is not markup: `plain_toast`, `use_markup(false)`, `markup_escape_text`; one `&` would leave it empty. `home_page.rs` is the main screen. Icons and `data/style*.css` are embedded by `data/resources.gresource.xml`.
+
+## Releasing
+
+`.github/workflows/build.yml` checks every push. `main` becomes the prerelease `main-latest`; a tag becomes a release with its `.deb`. To release: set `version` in `Cargo.toml`, run `cargo check` for `Cargo.lock`, commit, then `git tag v1.2.3 && git push origin v1.2.3`. `scripts/package.sh` builds the same `.deb` locally.
 
 ## Trying it
 

@@ -15,7 +15,10 @@ use astradrive_composition::{LocalServices, Services};
 use astradrive_domain::{Account, DriveItemId, Email};
 use astradrive_i18n::{FluentValue, Localizer};
 
-use cli::{AccountCommand, CacheCommand, Command, ConfigCommand, OfflineCommand, TrashCommand};
+use cli::{
+    AccountCommand, ActivityCommand, CacheCommand, Command, ConfigCommand, OfflineCommand,
+    TrashCommand,
+};
 
 fn main() -> ExitCode {
     let i18n = Localizer::from_system();
@@ -44,6 +47,7 @@ async fn run(command: Command, i18n: &Localizer) -> Result<(), String> {
         Command::Daemon => daemon(i18n).await?,
         Command::Offline(command) => offline(i18n, command).await?,
         Command::Cache(command) => cache(i18n, command).await?,
+        Command::Activity(command) => activity(i18n, command).await?,
         Command::Trash(TrashCommand::List { email }) => {
             let services = Services::new(i18n).await?;
             let account = find_account(&services.local, &email, i18n)?;
@@ -346,6 +350,64 @@ async fn offline(i18n: &Localizer, command: OfflineCommand) -> Result<(), String
             if !any {
                 println!("{}", i18n.tr("cli-offline-empty"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// How many lines `activity show` prints per account.
+const ACTIVITY_LINES: usize = 50;
+
+async fn activity(i18n: &Localizer, command: ActivityCommand) -> Result<(), String> {
+    let app_error = |e: AppError| i18n.app_error(&e);
+    let services = Services::new(i18n).await?;
+    let activities = services.activities();
+    match command {
+        ActivityCommand::Show { email } => {
+            let accounts = match email {
+                Some(email) => vec![find_account(&services.local, &email, i18n)?],
+                None => services.local.list_accounts().map_err(app_error)?,
+            };
+            let mut any = false;
+            for account in &accounts {
+                for conflict in activities.conflicts(account).map_err(app_error)? {
+                    any = true;
+                    let args = [
+                        ("id", conflict.seq.to_string().into()),
+                        ("name", conflict.drives.name.into()),
+                        ("mine", i18n.date_time(conflict.mine.modified).into()),
+                        ("drives", i18n.date_time(conflict.drives.modified).into()),
+                    ];
+                    println!("{}", i18n.tr_args("cli-activity-conflict", args));
+                }
+                let lines = activities.recent(account, ACTIVITY_LINES);
+                for line in lines.map_err(app_error)? {
+                    any = true;
+                    let at = i18n.date_time(line.activity.at);
+                    let what = i18n.happened(&line.activity.happened);
+                    let folder = line.folder.as_ref().map(|f| format!(" · {f}"));
+                    let folder = folder.unwrap_or_default();
+                    println!("{at}  {}  ({what}{folder})", i18n.line_name(&line));
+                }
+            }
+            if !any {
+                println!("{}", i18n.tr("cli-activity-empty"));
+            }
+        }
+        ActivityCommand::Resolve { id, keep } => {
+            for account in services.local.list_accounts().map_err(app_error)? {
+                let conflicts = activities.conflicts(&account).map_err(app_error)?;
+                let Some(conflict) = conflicts.iter().find(|c| c.seq.to_string() == id) else {
+                    continue;
+                };
+                let decided = activities.decide(&account, conflict, keep).await;
+                wake_host().await;
+                decided.map_err(app_error)?;
+                let name = [("name", conflict.drives.name.clone().into())];
+                println!("{}", i18n.tr_args("gui-conflict-done", name));
+                return Ok(());
+            }
+            return Err(i18n.tr_args("cli-activity-unknown", [("id", id.into())]));
         }
     }
     Ok(())

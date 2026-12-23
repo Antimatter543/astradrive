@@ -1058,7 +1058,7 @@ impl World {
         let changes = SendChanges::new(&self.tokens, &self.drive, &self.state);
         let mut undone = Vec::new();
         while let Some(result) = changes.next(&self.account).await {
-            undone.extend(result?.into_iter().map(|u| u.name));
+            undone.extend(result?.undone.into_iter().map(|u| u.name));
         }
         Ok(undone)
     }
@@ -1774,6 +1774,7 @@ async fn moving_to_the_desktop_trash_never_loses_what_is_only_here() {
     assert!(w.fake().find("docs", "draft.txt").is_some());
 }
 
+mod activity;
 mod dates_and_names;
 mod queue;
 mod races;

@@ -20,7 +20,7 @@ use astradrive_adapter_sqlite::SqliteDriveIndex;
 use astradrive_application::ports::{AccountRepository, SettingsRepository};
 use astradrive_application::streaming::StreamConfig;
 use astradrive_application::use_cases::{
-    AddAccount, DriveTrash, GetAccountStatus, Offline, RemoveAccount,
+    Activities, AddAccount, DriveTrash, GetAccountStatus, Offline, RemoveAccount,
 };
 use astradrive_application::{AppError, TokenProvider};
 use astradrive_domain::{Account, Settings};
@@ -186,6 +186,18 @@ impl Services {
             &self.local.settings,
             &*self.local.index,
             StreamConfig::default().block_size,
+        )
+    }
+
+    pub fn activities(
+        &self,
+    ) -> Activities<'_, GoogleAuthenticator, KeyringCredentialStore, GoogleDrive> {
+        Activities::new(
+            &self.tokens,
+            &self.drive,
+            &self.local.settings,
+            &*self.local.index,
+            &*self.local.index,
         )
     }
 

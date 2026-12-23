@@ -23,8 +23,8 @@ use astradrive_domain::{Account, Capabilities, DriveItem, DriveItemId, ItemKind}
 
 use super::{IndexUpdate, IndexedDrive, StreamState, content_of, version_of};
 use crate::ports::{
-    AccessToken, Authenticator, CredentialStore, DriveService, ItemChange, LocalChange, PortError,
-    QueuedChange, Trashed,
+    AccessToken, Authenticator, CredentialStore, DriveService, Happened, ItemChange, LocalChange,
+    Place, PortError, QueuedChange, Trashed, What,
 };
 use crate::{AppError, TokenProvider};
 
@@ -78,6 +78,16 @@ impl Pending {
             }
             None => ItemChange::Removed(id),
         }
+    }
+
+    /// Whether how an item is in Drive came from this computer, whose answer
+    /// may still be on its way.
+    pub(super) fn is_ours(&self, now: &ItemChange) -> bool {
+        let ItemChange::Changed(item) = now else {
+            return false;
+        };
+        let ours = self.ours.get(&item.id);
+        item.kind != ItemKind::Folder && ours.is_some_and(|ours| ours.contains(&version_of(item)))
     }
 
     /// Notes how an item is in Drive after a change from here. Returns how it
@@ -218,9 +228,18 @@ struct Uploading {
     any: bool,
 }
 
+/// What sending a change did.
+#[derive(Debug, Default)]
+pub struct Sent {
+    /// `None` if nothing was left to do, or something else was done elsewhere.
+    pub done: Option<Happened>,
+    pub undone: Vec<Undone>,
+}
+
 /// A change that could not be made in Drive, and was undone here.
 #[derive(Debug)]
 pub struct Undone {
+    pub id: DriveItemId,
     pub name: String,
     pub error: AppError,
 }
@@ -250,11 +269,11 @@ where
         }
     }
 
-    /// Sends one change, and returns what was undone, if Drive refused it.
+    /// Sends one change; what was undone comes back if Drive refused it.
     /// `None` if there is none, or those left wait for one being sent or for
     /// an upload. After an error (no connection) it is still queued. Several
     /// may run at once. The index should be up to date with Drive.
-    pub async fn next(&self, account: &Account) -> Option<Result<Vec<Undone>, AppError>> {
+    pub async fn next(&self, account: &Account) -> Option<Result<Sent, AppError>> {
         let queued = {
             // Both locked, so no upload of the same item begins in between.
             let table = self.state.table();
@@ -281,16 +300,16 @@ where
         Some(result)
     }
 
-    async fn send(
-        &self,
-        account: &Account,
-        queued: &QueuedChange,
-    ) -> Result<Vec<Undone>, AppError> {
+    async fn send(&self, account: &Account, queued: &QueuedChange) -> Result<Sent, AppError> {
         let token = self.tokens.access_token(account).await?;
         let error = match self.drive.perform(&token, queued).await {
             Ok(now) => {
+                let done = self.happened(queued, &now);
                 self.settle(queued, now)?;
-                return Ok(Vec::new());
+                return Ok(Sent {
+                    done,
+                    undone: Vec::new(),
+                });
             }
             Err(e) if e.is_unreachable() || e.is_unauthorized() => return Err(AppError::Drive(e)),
             Err(e) => AppError::Drive(e),
@@ -309,8 +328,33 @@ where
             _ => String::new(),
         };
         self.settle(queued, now)?;
-        undone.push(Undone { name, error });
-        Ok(undone)
+        undone.push(Undone {
+            id: queued.id.clone(),
+            name,
+            error,
+        });
+        Ok(Sent { done: None, undone })
+    }
+
+    fn happened(&self, queued: &QueuedChange, now: &ItemChange) -> Option<Happened> {
+        let what = match (&queued.change, now) {
+            (LocalChange::CreateFolder { .. }, ItemChange::Changed(_)) => What::Added,
+            (LocalChange::Move { to, .. }, ItemChange::Changed(_)) => match to {
+                Some(to) if queued.from.as_ref() != Some(to) => What::Moved,
+                _ => What::Renamed,
+            },
+            (LocalChange::Restore, ItemChange::Changed(_)) => What::Restored,
+            (LocalChange::Trash { .. } | LocalChange::RemoveFolder, ItemChange::Removed(id)) => {
+                let pending = self.drive.pending();
+                let item = pending.last_seen.get(id)?;
+                return Some(Happened::to(item, Place::Here, What::Deleted));
+            }
+            _ => return None,
+        };
+        match now {
+            ItemChange::Changed(item) => Some(Happened::to(item, Place::Here, what)),
+            ItemChange::Removed(_) => None,
+        }
     }
 
     /// Undoes trashing the folders `item` is still in, though it was moved out
@@ -334,6 +378,7 @@ where
             let now = self.look(token, &folder.id).await?;
             if let ItemChange::Changed(folder) = &now {
                 undone.push(Undone {
+                    id: folder.id.clone(),
                     name: folder.name.clone(),
                     error: AppError::Drive(PortError::new(format!("“{}” is in it", item.name))),
                 });
@@ -681,11 +726,16 @@ impl<D: DriveService> IndexedDrive<D> {
     /// Whether a folder is in Drive and not in the trash, nor any above it,
     /// as far as the index knows. One that is only about to be trashed is.
     pub(super) fn is_there(&self, folder: &DriveItemId) -> Result<bool, PortError> {
-        let Some(drives) = self.known_drives() else {
+        if self.known_drives().is_none() {
             return Ok(true);
-        };
-        let around = self.around(&self.pending(), [folder.clone()]);
-        Ok(drives.iter().any(|d| around.contains(&d.root)))
+        }
+        Ok(self.is_in_a_drive(&self.pending(), folder))
+    }
+
+    pub(super) fn is_in_a_drive(&self, pending: &Pending, folder: &DriveItemId) -> bool {
+        let around = self.around(pending, [folder.clone()]);
+        let mut drives = self.known_drives().into_iter().flatten();
+        drives.any(|d| around.contains(&d.root))
     }
 
     /// Items and all folders around them, up to the drives they are in, also

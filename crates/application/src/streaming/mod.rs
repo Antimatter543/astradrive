@@ -39,7 +39,7 @@ use crate::ports::{
 use crate::{AppError, TokenProvider};
 
 pub use index::{IndexUpdate, IndexedDrive, REBUILD_INTERVAL, UpdateIndex};
-pub use queue::{SendChanges, Undone};
+pub use queue::{SendChanges, Sent, Undone};
 pub use status::{FileState, FileStatus, Pinned};
 pub use upload::{ReadyUpload, UploadOutcome, Uploads};
 
@@ -49,6 +49,23 @@ pub struct Waiting {
     pub files: usize,
     /// Names of those whose upload failed other than for being offline.
     pub failed: Vec<String>,
+}
+
+/// Where a file that is not in Drive yet stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UploadState {
+    Sending,
+    Failed,
+    Waiting,
+}
+
+/// A file written here that is not in Drive yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsent {
+    pub name: String,
+    pub state: UploadState,
+    pub sent: u64,
+    pub size: u64,
 }
 
 /// Identifies a node for the lifetime of a mount (the FUSE inode number).
@@ -218,6 +235,8 @@ struct Staging {
     interrupted: bool,
     /// What to tell once it is uploaded.
     outcome: UploadOutcome,
+    /// How much of it the current upload has read.
+    sent: u64,
 }
 
 impl Staging {
@@ -234,6 +253,7 @@ impl Staging {
             saved: false,
             interrupted: false,
             outcome: UploadOutcome::default(),
+            sent: 0,
         }
     }
 
@@ -673,6 +693,31 @@ impl StreamState {
             }
         }
         waiting
+    }
+
+    /// The first `limit` files that are not uploaded yet, those being sent
+    /// first.
+    pub fn unsent_files(&self, limit: usize) -> Vec<Unsent> {
+        let mut files: Vec<_> = {
+            let table = self.table();
+            let staged = table.staged.values();
+            let unsent = staged.filter(|s| s.dirty() && !s.file.stays_here());
+            unsent
+                .map(|s| Unsent {
+                    name: s.file.name.clone(),
+                    state: match table.uploading.contains_key(&s.file.key) {
+                        true => UploadState::Sending,
+                        false if s.failed => UploadState::Failed,
+                        false => UploadState::Waiting,
+                    },
+                    sent: s.sent,
+                    size: s.len,
+                })
+                .collect()
+        };
+        files.sort_by(|a, b| (a.state, &a.name).cmp(&(b.state, &b.name)));
+        files.truncate(limit);
+        files
     }
 
     /// The [`place`](Staging::place) of each file that is not uploaded yet.

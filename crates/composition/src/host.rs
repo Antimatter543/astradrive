@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use astradrive_adapter_dbus::{
-    HostControl, HostStatus, STATE_IDLE, STATE_OFFLINE, STATE_SYNCING, ServeError,
+    HostControl, HostStatus, STATE_IDLE, STATE_OFFLINE, STATE_SYNCING, ServeError, UPLOAD_FAILED,
+    UPLOAD_SENDING, UPLOAD_WAITING, Upload,
 };
 use astradrive_application::AppError;
 use astradrive_application::ports::BlockCache;
+use astradrive_application::streaming::UploadState;
 use astradrive_application::use_cases::OfflineFile;
 use astradrive_domain::{Account, AccountId, DriveItemId, Settings};
 use astradrive_i18n::{FluentValue, Localizer};
@@ -22,6 +24,9 @@ use crate::Services;
 
 /// How often the status shown in the tray is brought up to date.
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Per account, of the files not in Drive yet: there may be thousands.
+const UPLOADS_SHOWN: usize = 20;
 
 const MOUNT_RETRY: Duration = Duration::from_secs(5);
 
@@ -82,11 +87,16 @@ pub struct SyncHost {
 struct Control {
     commands: mpsc::UnboundedSender<Command>,
     status: watch::Receiver<HostStatus>,
+    uploads: watch::Receiver<Vec<Upload>>,
 }
 
 impl HostControl for Control {
     fn status(&self) -> HostStatus {
         self.status.borrow().clone()
+    }
+
+    fn uploads(&self) -> Vec<Upload> {
+        self.uploads.borrow().clone()
     }
 
     fn sync_now(&self) {
@@ -115,7 +125,12 @@ impl SyncHost {
             state: STATE_IDLE.into(),
             ..HostStatus::default()
         });
-        let control = Arc::new(Control { commands, status });
+        let (uploads_tx, uploads) = watch::channel(Vec::new());
+        let control = Arc::new(Control {
+            commands,
+            status,
+            uploads,
+        });
         let bus = astradrive_adapter_dbus::serve(control.clone())
             .await
             .map_err(|e| match e {
@@ -127,7 +142,9 @@ impl SyncHost {
             notify,
             last_problem: Mutex::default(),
         });
-        let task = tokio::spawn(run(services, i18n, reporter, receiver, status_tx));
+        let task = tokio::spawn(run(
+            services, i18n, reporter, receiver, status_tx, uploads_tx,
+        ));
         Ok(Self {
             control,
             task,
@@ -171,6 +188,7 @@ async fn run(
     reporter: Arc<Reporter>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     status: watch::Sender<HostStatus>,
+    uploads: watch::Sender<Vec<Upload>>,
 ) {
     let mut mounts = Mounts::default();
     loop {
@@ -202,6 +220,7 @@ async fn run(
                 *status = current;
                 changed
             });
+            uploads.send_replace(mounts.uploads());
             tokio::select! {
                 () = tokio::time::sleep_until(next) => break,
                 () = tokio::time::sleep(STATUS_INTERVAL) => {}
@@ -325,6 +344,27 @@ impl Mounts {
         for (_, mount) in self.mounted.values() {
             mount.check_now();
         }
+    }
+
+    fn uploads(&self) -> Vec<Upload> {
+        let mounts = self.mounted.values();
+        mounts
+            .flat_map(|(_, mount)| {
+                let files = mount.unsent_files(UPLOADS_SHOWN).into_iter();
+                files.map(|file| Upload {
+                    account: mount.account().email.to_string(),
+                    name: file.name,
+                    state: match file.state {
+                        UploadState::Sending => UPLOAD_SENDING,
+                        UploadState::Failed => UPLOAD_FAILED,
+                        UploadState::Waiting => UPLOAD_WAITING,
+                    }
+                    .into(),
+                    sent: file.sent,
+                    size: file.size,
+                })
+            })
+            .collect()
     }
 
     /// `round` is when accounts were last looked at, and `broken` why they

@@ -211,6 +211,70 @@ gui-offline-all-subtitle = Los archivos nuevos se descargan en cuanto aparecen
 gui-offline-all-on = Toda Mi unidad ya está incluida.
 gui-offline-items = Archivos y carpetas
 
+## Activity
+
+gui-activity = Actividad
+gui-activity-subtitle = Lo que se subió y cambió
+activity-conflicts = { $count ->
+    [one] 1 archivo cambió en dos lugares: elige qué conservar
+   *[other] { $count } archivos cambiaron en dos lugares: elige qué conservar
+}
+activity-others = { $count ->
+    [one] { $name } y 1 más
+   *[other] { $name } y { $count } más
+}
+activity-added = Subido
+activity-created = Creada
+activity-edited = Cambios subidos
+activity-renamed = Renombrado
+activity-moved = Movido
+activity-deleted = Movido a la papelera
+activity-restored = Restaurado
+activity-saved-elsewhere = Guardado aquí, porque su carpeta ya no existe o es de solo lectura
+activity-refused = Cambio deshecho: { $details }
+activity-drive-added = Añadido en Google Drive
+activity-drive-edited = Cambiado en Google Drive
+activity-drive-renamed = Renombrado en Google Drive
+activity-drive-moved = Movido en Google Drive
+activity-drive-deleted = Eliminado en Google Drive
+activity-kept-mine = Cambió en dos lugares; conservaste la versión de este equipo
+activity-kept-drives = Cambió en dos lugares; conservaste la versión de Google Drive
+activity-kept-both = Cambió en dos lugares; conservaste ambas
+activity-today = Hoy
+activity-yesterday = Ayer
+# strftime syntax, as date-format.
+day-format = %d/%m/%Y
+time-format = %H:%M
+gui-activity-decide = Elige qué conservar
+gui-activity-decide-subtitle = Cambió aquí y en Google Drive · { $date }
+gui-activity-uploading = De camino a Google Drive
+gui-activity-sent = { $sent } de { $size }
+gui-activity-waiting = En espera · { $size }
+gui-activity-failed = Aún no se pudo subir; se vuelve a intentar · { $size }
+gui-activity-empty-title = Nada todavía
+gui-activity-empty-description = Aquí aparecerán los archivos subidos desde este equipo y los cambios hechos en otros lugares.
+gui-conflict-resolve = Elegir…
+gui-conflict-title = Cambió en dos lugares
+gui-conflict-body = “{ $name }” cambió en este equipo y también en Google Drive. Las dos versiones están a salvo.
+gui-conflict-mine = Versión de este equipo
+gui-conflict-drives = Versión de Google Drive
+gui-conflict-version = { $date } · { $size }
+gui-conflict-open = Abrir
+gui-conflict-keep = Conservar esta
+gui-conflict-both = Conservar ambas
+gui-conflict-note = La versión que no conserves sigue en Google Drive durante 30 días: en la papelera o en el historial de versiones del archivo.
+gui-conflict-read-only = No puedes cambiar este archivo, así que tu versión se queda como copia.
+gui-conflict-done = “{ $name }”: listo.
+cli-activity-about = Mostrar lo que se subió y cambió hace poco, y los archivos que cambiaron en dos lugares
+cli-activity-resolve-about = Elegir qué versión conservar de un archivo que cambió en dos lugares
+cli-activity-id = Su número, como lo muestra "activity show"
+cli-activity-show-about = Listarlos, de los más recientes a los más antiguos
+cli-activity-keep = mine (la versión de este equipo), drive (la de Google Drive) o both (ambas)
+cli-activity-empty = Nada todavía.
+cli-activity-unknown = No hay ningún archivo así por decidir: { $id }
+cli-activity-conflict = [{ $id }] { $name }  cambió aquí ({ $mine }) y en Google Drive ({ $drives })
+error-changed-again = El archivo acaba de cambiar otra vez. Mira de nuevo las dos versiones y elige.
+
 ## Errors
 
 error-account-not-found = No hay ninguna cuenta con el correo { $email }.

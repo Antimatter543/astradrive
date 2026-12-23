@@ -10,10 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 use astradrive_adapter_fuse::{Mount, StreamBackend};
 use astradrive_adapter_localfs::DiskStaging;
 use astradrive_application::AppError;
-use astradrive_application::ports::{PortError, StagingArea};
+use astradrive_application::ports::{ActivityLog, Happened, Place, PortError, StagingArea, What};
 use astradrive_application::streaming::{
-    Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, SendChanges, StreamConfig, StreamError,
-    StreamState, StreamingDrive, UpdateIndex, UploadOutcome, Uploads, Waiting,
+    Entry, FileStatus, IndexedDrive, NodeAttr, NodeId, SendChanges, Sent, StreamConfig,
+    StreamError, StreamState, StreamingDrive, Unsent, UpdateIndex, UploadOutcome, Uploads, Waiting,
 };
 use astradrive_domain::{Account, StorageQuota};
 use astradrive_i18n::Localizer;
@@ -36,7 +36,8 @@ const UPLOAD_WORKERS: usize = 6;
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     Log(String),
-    /// A file changed in Drive while being edited here; this copy kept the edit.
+    /// A file changed in Drive while being edited here; this copy kept the
+    /// edit. The user may decide which one to keep.
     ConflictCopy {
         account: String,
         name: String,
@@ -130,7 +131,20 @@ impl AccountStream {
         )
     }
 
+    /// Notes what happened, for the user to look at.
+    fn note(&self, happened: &[Happened]) {
+        if happened.is_empty() {
+            return;
+        }
+        let log = &self.services.local.index;
+        if let Err(e) = log.add(&self.account.id, happened, SystemTime::now()) {
+            let e = self.i18n.app_error(&AppError::Storage(e));
+            (self.events)(StreamEvent::Log(format!("{}: {e}", self.account.email)));
+        }
+    }
+
     fn log_outcome(&self, name: String, outcome: UploadOutcome) {
+        self.note(outcome.done.as_slice());
         if let Some(copy) = &outcome.conflict_copy {
             (self.events)(StreamEvent::ConflictCopy {
                 account: self.account.email.to_string(),
@@ -208,6 +222,7 @@ impl AccountStream {
         };
         if let Ok(update) = &result {
             self.state.index_changed(update);
+            self.note(&update.elsewhere);
             self.changes.notify_one();
             if before.offline || before.problem.is_some() {
                 self.state.retry_now();
@@ -250,18 +265,28 @@ impl AccountStream {
     /// Sends one change: whether that worked; `None` if there was none to send.
     async fn send_change(&self) -> Option<bool> {
         let changes = SendChanges::new(&self.services.tokens, &self.drive, &self.state);
-        let Ok(undone) = changes.next(&self.account).await? else {
+        let Ok(Sent { done, undone }) = changes.next(&self.account).await? else {
             return Some(false);
         };
+        self.note(done.as_slice());
         // In case all others found nothing just before, and for the files
         // waiting for their folder.
         self.changes.notify_one();
         self.wake_uploads();
         for undone in undone {
+            let message = self.i18n.app_error(&undone.error);
+            self.note(&[Happened {
+                id: undone.id,
+                name: undone.name.clone(),
+                is_folder: false,
+                folder: None,
+                place: Place::Here,
+                what: What::Refused(message.clone()),
+            }]);
             (self.events)(StreamEvent::ChangeUndone {
                 account: self.account.email.to_string(),
                 name: undone.name,
-                message: self.i18n.app_error(&undone.error),
+                message,
             });
         }
         Some(true)
@@ -500,6 +525,11 @@ impl StreamMount {
     /// Whether a program has a file open for writing.
     pub fn writing(&self) -> bool {
         self.stream.state.writing()
+    }
+
+    /// The first `limit` files not in Drive yet, those being sent first.
+    pub fn unsent_files(&self, limit: usize) -> Vec<Unsent> {
+        self.stream.state.unsent_files(limit)
     }
 
     pub fn waiting(&self) -> Waiting {

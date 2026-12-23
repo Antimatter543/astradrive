@@ -31,8 +31,9 @@ use super::{
 };
 use crate::AppError;
 use crate::ports::{
-    AccessToken, Authenticator, BlockKey, CredentialStore, DriveService, FileReader, ItemChange,
-    LocalChange, PortError, StagedFile, StagedTarget, StagingArea, Trashed, UploadTarget,
+    AccessToken, Authenticator, BlockKey, CredentialStore, DriveService, FileReader, Happened,
+    ItemChange, LocalChange, Place, PortError, StagedFile, StagedTarget, StagingArea, Trashed,
+    UploadTarget, What,
 };
 
 /// How long a folder found usable is not asked about again: many files
@@ -54,6 +55,10 @@ pub struct UploadOutcome {
     pub conflict_copy: Option<String>,
     /// Name of the folder it went to, as its own is gone or read-only.
     pub moved_to: Option<String>,
+    /// The file that one is a copy of.
+    pub conflict_with: Option<DriveItemId>,
+    /// What it did, for the user to see; `None` if nothing.
+    pub done: Option<Happened>,
 }
 
 /// Which staged files to upload.
@@ -79,6 +84,7 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// before handing over the last piece.
 struct StagedReader<'a> {
     staging: &'a dyn StagingArea,
+    state: &'a StreamState,
     key: &'a str,
     offset: u64,
     len: u64,
@@ -110,6 +116,9 @@ impl FileReader for StagedReader<'_> {
         buf[..data.len()].copy_from_slice(&data);
         self.offset += data.len() as u64;
         self.hash.update(&data);
+        if let Some(staging) = self.state.table().staged.get_mut(self.key) {
+            staging.sent = self.offset;
+        }
         self.ended().await?;
         Ok(data.len())
     }
@@ -289,7 +298,8 @@ where
         let token = self.tokens.access_token(self.account).await?;
         // Again whenever something happened to it while it was sent, until
         // nothing does between looking and recording.
-        let (outcome, item, intact) = loop {
+        let mut is_new;
+        let (mut outcome, item, intact) = loop {
             let (sent, item, len, intact) = match self.next_step(&token, key, file).await? {
                 Next::AlreadyThere(file, item) => {
                     let len = self.staging.len(key).map_err(AppError::Storage)?;
@@ -354,7 +364,7 @@ where
                 _ => {}
             }
             let Some(now) = now else { return nothing };
-            let is_new = matches!(sent.target, StagedTarget::New { .. });
+            is_new = matches!(sent.target, StagedTarget::New { .. });
             if is_new && (now.target != sent.target || now.name != sent.name) {
                 // Renamed or moved: the file just created follows. If it did
                 // not arrive intact, another takes its place.
@@ -385,6 +395,22 @@ where
             }
             file = now;
         };
+        let what = match (&outcome.conflict_with, &outcome.moved_to) {
+            (Some(with), _) => What::Conflict {
+                with: with.clone(),
+                kept: None,
+            },
+            (None, Some(_)) => What::SavedElsewhere,
+            (None, None) if is_new => What::Added,
+            (None, None) => What::Edited,
+        };
+        let mut done = Happened::to(&item, Place::Here, what);
+        if let Some(original) = &outcome.conflict_with
+            && let Some(original) = self.drive.known_item(original)
+        {
+            done.name = original.name;
+        }
+        outcome.done = Some(done);
         // Not always the folder it was put in: that may be gone.
         self.state.index_changed(&IndexUpdate {
             folders: item.parents,
@@ -486,7 +512,7 @@ where
                         Some(parent) => parent,
                         None => self.my_drive(token).await?,
                     };
-                    let folder = parent.clone();
+                    let (folder, original) = (parent.clone(), id);
                     let mut settled = false;
                     let changed = self.settle(key, &file, |f| {
                         f.name.clone_from(&name);
@@ -499,6 +525,7 @@ where
                         staging.interrupted = false;
                         if conflict {
                             staging.outcome.conflict_copy = Some(name);
+                            staging.outcome.conflict_with = Some(original);
                         }
                     }
                     // What is in Drive shows beside it from now on.
@@ -729,8 +756,12 @@ where
             },
             StagedTarget::New { id: None, .. } => unreachable!("reserved by next_step"),
         };
+        if let Some(staging) = self.state.table().staged.get_mut(key) {
+            staging.sent = 0;
+        }
         let mut reader = StagedReader {
             staging: self.staging,
+            state: self.state,
             key,
             offset: 0,
             len,
@@ -753,13 +784,16 @@ where
                     self.record(key, true, |f| {
                         wanted = in_drive(&f.target) == in_drive(&file.target);
                         if wanted {
-                            f.sent = Some(md5);
+                            f.sent = Some(md5.clone());
                         }
                     })
                     .map_err(PortError::new)?;
                     if !wanted {
                         clash.store(true, Ordering::Relaxed);
                         return Err(PortError::new("changed here meanwhile"));
+                    }
+                    if let Some(id) = in_drive(&file.target) {
+                        self.drive.add_ours(id, md5);
                     }
                     Ok(())
                 })

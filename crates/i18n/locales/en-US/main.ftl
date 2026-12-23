@@ -211,6 +211,70 @@ gui-offline-all-subtitle = New files are downloaded as they appear
 gui-offline-all-on = All of My Drive is already included.
 gui-offline-items = Files and Folders
 
+## Activity
+
+gui-activity = Activity
+gui-activity-subtitle = What was uploaded and changed
+activity-conflicts = { $count ->
+    [one] 1 file changed in two places: choose what to keep
+   *[other] { $count } files changed in two places: choose what to keep
+}
+activity-others = { $count ->
+    [one] { $name } and 1 more
+   *[other] { $name } and { $count } more
+}
+activity-added = Uploaded
+activity-created = Created
+activity-edited = Changes uploaded
+activity-renamed = Renamed
+activity-moved = Moved
+activity-deleted = Moved to the trash
+activity-restored = Restored
+activity-saved-elsewhere = Saved here, as its own folder is gone or read-only
+activity-refused = Change undone: { $details }
+activity-drive-added = Added in Google Drive
+activity-drive-edited = Changed in Google Drive
+activity-drive-renamed = Renamed in Google Drive
+activity-drive-moved = Moved in Google Drive
+activity-drive-deleted = Deleted in Google Drive
+activity-kept-mine = Changed in two places; you kept this computer's version
+activity-kept-drives = Changed in two places; you kept Google Drive's version
+activity-kept-both = Changed in two places; you kept both
+activity-today = Today
+activity-yesterday = Yesterday
+# strftime syntax, as date-format.
+day-format = %Y-%m-%d
+time-format = %H:%M
+gui-activity-decide = Choose What to Keep
+gui-activity-decide-subtitle = Changed here and in Google Drive · { $date }
+gui-activity-uploading = On the Way to Google Drive
+gui-activity-sent = { $sent } of { $size }
+gui-activity-waiting = Waiting · { $size }
+gui-activity-failed = Could not be uploaded yet; trying again · { $size }
+gui-activity-empty-title = Nothing Yet
+gui-activity-empty-description = Files uploaded from this computer and changes made elsewhere will show up here.
+gui-conflict-resolve = Choose…
+gui-conflict-title = Changed in Two Places
+gui-conflict-body = “{ $name }” was changed both on this computer and in Google Drive. Both versions are safe.
+gui-conflict-mine = This Computer's Version
+gui-conflict-drives = Google Drive's Version
+gui-conflict-version = { $date } · { $size }
+gui-conflict-open = Open
+gui-conflict-keep = Keep This
+gui-conflict-both = Keep Both
+gui-conflict-note = The version you do not keep can still be found in Google Drive for 30 days: in the trash, or in the file's version history.
+gui-conflict-read-only = You may not change this file, so your version stays a copy.
+gui-conflict-done = “{ $name }”: done.
+cli-activity-about = Show what was uploaded and changed lately, and files changed in two places
+cli-activity-resolve-about = Choose which version to keep of a file changed in two places
+cli-activity-id = Its number, as shown by "activity show"
+cli-activity-show-about = List them, newest first
+cli-activity-keep = mine (this computer's version), drive (Google Drive's) or both
+cli-activity-empty = Nothing yet.
+cli-activity-unknown = There is no such file to decide about: { $id }
+cli-activity-conflict = [{ $id }] { $name }  changed here ({ $mine }) and in Google Drive ({ $drives })
+error-changed-again = The file changed again just now. Look at both versions once more, then choose.
+
 ## Errors
 
 error-account-not-found = No account with email { $email }.

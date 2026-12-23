@@ -4,6 +4,7 @@
 //! GTK runs on the main thread; use cases and background sync run on a Tokio
 //! runtime (see [`ctx::runtime`]) and their results come back to the main thread.
 
+mod activity_page;
 mod autostart;
 mod ctx;
 mod home_page;
@@ -14,6 +15,7 @@ mod trash_page;
 mod tray;
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,6 +117,16 @@ fn activate(app: &adw::Application, hidden: bool) {
     };
     let ctx = ctx::Ctx::new(i18n.clone(), services, status, &nav, &toasts);
     nav.add(&home_page::build(&ctx));
+    let string = Some(glib::VariantTy::STRING);
+    let show_activity = gtk::gio::SimpleAction::new("show-activity", string);
+    let (shown, activity) = (window.downgrade(), Rc::downgrade(&ctx));
+    show_activity.connect_activate(move |_, email| {
+        if let (Some(window), Some(ctx)) = (shown.upgrade(), activity.upgrade()) {
+            window.present();
+            ctx.show_activity(email.and_then(|e| e.str()).unwrap_or_default());
+        }
+    });
+    app.add_action(&show_activity);
 
     let host = host.map(Arc::new);
     if let Ok(host) = &host {

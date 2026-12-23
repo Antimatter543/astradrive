@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use astradrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId};
+use astradrive_domain::{Account, AccountId, Drive, DriveItem, DriveItemId, ItemKind};
 
 use crate::ports::{
-    AccessToken, Authenticator, CredentialStore, DriveIndex, DriveService, FileReader, ItemChange,
-    PortError, UploadTarget,
+    AccessToken, Authenticator, CredentialStore, DriveIndex, DriveService, FileReader, Happened,
+    IndexStatus, ItemChange, Place, PortError, UploadTarget, What,
 };
 
 use super::queue::Pending;
+use super::{content_of, version_of};
 use crate::{AppError, TokenProvider};
 
 /// The whole Drive is listed again this often, a safety net for anything
@@ -33,6 +34,8 @@ pub struct IndexUpdate {
     pub folders: Vec<DriveItemId>,
     /// The list of shared drives may have changed.
     pub drives_changed: bool,
+    /// What was done elsewhere, for the user to see.
+    pub elsewhere: Vec<Happened>,
 }
 
 /// Brings an account's index up to date: lists the whole Drive the first
@@ -61,27 +64,49 @@ where
     }
 
     async fn update(&self, account: &Account) -> Result<IndexUpdate, AppError> {
-        let (drive, (index, _)) = (self.drive.google(), self.drive.index());
+        let (index, _) = self.drive.index();
         self.drive.pending().confirmed.clear();
         let status = index.status(&account.id).map_err(AppError::Storage)?;
         let token = self.tokens.access_token(account).await?;
         self.keep_spare_ids(&token, account).await?;
         // A build time in the future (clock changed) also rebuilds.
-        let current = status.filter(|s| s.built.elapsed().is_ok_and(|age| age < REBUILD_INTERVAL));
-        let Some(status) = current else {
-            self.rebuild(&token, account).await?;
-            self.drive.changed();
-            return Ok(IndexUpdate {
-                rebuilt: true,
-                ..IndexUpdate::default()
-            });
+        let fresh = |s: &IndexStatus| s.built.elapsed().is_ok_and(|age| age < REBUILD_INTERVAL);
+        if status.as_ref().is_some_and(fresh) {
+            return self.read_feed(&token, account, status.as_ref()).await;
+        }
+        // Read first, as only the feed tells what was done while this
+        // computer was off. What it cannot tell, the rebuild finds anyway.
+        let elsewhere = match self.read_feed(&token, account, status.as_ref()).await {
+            Ok(update) => update.elsewhere,
+            Err(e) if e.is_unreachable() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        self.rebuild(&token, account).await?;
+        self.drive.changed();
+        Ok(IndexUpdate {
+            rebuilt: true,
+            elsewhere,
+            ..IndexUpdate::default()
+        })
+    }
+
+    /// Applies what changed since `status`.
+    async fn read_feed(
+        &self,
+        token: &AccessToken,
+        account: &Account,
+        status: Option<&IndexStatus>,
+    ) -> Result<IndexUpdate, AppError> {
+        let (drive, (index, _)) = (self.drive.google(), self.drive.index());
+        let Some(status) = status else {
+            return Ok(IndexUpdate::default());
         };
         let changed = drive
-            .changed_items(&token, &status.cursor)
+            .changed_items(token, &status.cursor)
             .await
             .map_err(AppError::Drive)?;
         if changed.drives_changed {
-            let drives = drive.drives(&token).await.map_err(AppError::Drive)?;
+            let drives = drive.drives(token).await.map_err(AppError::Drive)?;
             index
                 .set_drives(&account.id, &drives)
                 .map_err(AppError::Storage)?;
@@ -98,16 +123,71 @@ where
         let changes: Vec<_> = changes.into_iter().map(|c| pending.project(c)).collect();
         // Those passed over are read again next time.
         let cursor = (changes.len() == all).then_some(changed.cursor.as_str());
+        // How each was shown here before.
+        let before = changes.iter().map(|change| {
+            let item = index.item(&account.id, change.id())?;
+            Ok(item.filter(|item| self.is_shown(&pending, item)))
+        });
+        let before: Vec<_> = before
+            .collect::<Result<_, _>>()
+            .map_err(AppError::Storage)?;
         let folders = index
             .apply(&account.id, &changes, cursor)
             .map_err(AppError::Storage)?;
+        let changes = before.into_iter().zip(changes);
+        let elsewhere = changes
+            .filter(|(_, now)| !pending.is_ours(now))
+            .filter_map(|(before, now)| self.happened(&pending, before, now))
+            .collect();
         drop(pending);
         self.drive.changed();
         Ok(IndexUpdate {
             rebuilt: false,
             folders,
             drives_changed: changed.drives_changed,
+            elsewhere,
         })
+    }
+
+    /// Whether an item is somewhere in the folders shown here.
+    fn is_shown(&self, pending: &Pending, item: &DriveItem) -> bool {
+        content_of(item).is_some()
+            && item
+                .parents
+                .first()
+                .is_some_and(|f| self.drive.is_in_a_drive(pending, f))
+    }
+
+    /// What a change done elsewhere means to the user, if anything: not that
+    /// something is gone with its folder. `before`: if it was shown.
+    fn happened(
+        &self,
+        pending: &Pending,
+        before: Option<DriveItem>,
+        now: ItemChange,
+    ) -> Option<Happened> {
+        let now = match now {
+            ItemChange::Changed(item) => item,
+            ItemChange::Removed(_) => {
+                let gone = before.filter(|item| self.is_shown(pending, item))?;
+                return Some(Happened::to(&gone, Place::Drive, What::Deleted));
+            }
+        };
+        if !self.is_shown(pending, &now) {
+            return None;
+        }
+        let what = match before {
+            None => What::Added,
+            Some(before) if before.parents != now.parents => What::Moved,
+            Some(before) if before.name != now.name => What::Renamed,
+            Some(before)
+                if now.kind != ItemKind::Folder && version_of(&before) != version_of(&now) =>
+            {
+                What::Edited
+            }
+            Some(_) => return None,
+        };
+        Some(Happened::to(&now, Place::Drive, what))
     }
 
     /// For folders created without internet.

@@ -11,16 +11,16 @@ use std::time::SystemTime;
 
 use md5::{Digest, Md5};
 
-use astradrive_domain::local_name::{assign_names, local_name};
 use astradrive_domain::{
     Account, Capabilities, Drive, DriveItem, DriveItemId, DriveKind, ItemKind,
 };
 
+use super::names;
 use crate::ports::{
     Authenticator, BlockCache, BlockKey, CredentialStore, DriveIndex, DriveService, PortError,
     SettingsRepository,
 };
-use crate::streaming::{SHARED_DRIVES_NAMES, hex, is_md5, version_of};
+use crate::streaming::{hex, is_md5, version_of};
 use crate::{AppError, TokenProvider};
 
 /// Blocks fetched per request when downloading for offline use.
@@ -427,22 +427,8 @@ where
                 .map(|d| d.root.clone())
         } else if top == settings.shared_drives_folder {
             let name = parts.next().ok_or_else(not_found)?;
-            let shared: Vec<(DriveItemId, String)> = drives
-                .iter()
-                .filter_map(|d| match &d.kind {
-                    DriveKind::Shared { name } => {
-                        Some((d.root.clone(), local_name(name, &ItemKind::Folder)))
-                    }
-                    DriveKind::MyDrive => None,
-                })
-                .collect();
-            let recorded = self
-                .index
-                .local_names(&account.id, &DriveItemId::new(SHARED_DRIVES_NAMES))
+            let names = names::of_shared_drives(self.index, &account.id, &drives)
                 .map_err(AppError::Storage)?;
-            let names = assign_names(shared.iter().map(|(id, n)| (id, n.clone())), |id| {
-                recorded.get(id).cloned()
-            });
             names.into_iter().find(|(_, n)| n == name).map(|(id, _)| id)
         } else {
             None
@@ -453,23 +439,8 @@ where
             .ok_or_else(not_found)?;
         for name in parts {
             let children = self.children(account, &current.id).await?;
-            let shown: Vec<&DriveItem> = children
-                .iter()
-                .filter(|i| {
-                    matches!(
-                        i.kind,
-                        ItemKind::Folder | ItemKind::File { .. } | ItemKind::GoogleDoc { .. }
-                    )
-                })
-                .collect();
-            let recorded = self
-                .index
-                .local_names(&account.id, &current.id)
+            let names = names::in_folder(self.index, &account.id, &current.id, &children)
                 .map_err(AppError::Storage)?;
-            let names = assign_names(
-                shown.iter().map(|i| (&i.id, local_name(&i.name, &i.kind))),
-                |id| recorded.get(id).cloned(),
-            );
             let id = names
                 .into_iter()
                 .find(|(_, n)| n == name)

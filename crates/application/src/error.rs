@@ -18,6 +18,9 @@ pub enum AppError {
     /// Streamed files written here are not all in Drive yet.
     #[error("{0} streamed files are not uploaded yet")]
     PendingUploads(usize),
+    /// What the user decided about is not what it was any more.
+    #[error("it changed again meanwhile")]
+    ChangedAgain,
     #[error("sync folder must be an absolute path: {0}")]
     InvalidSyncRoot(PathBuf),
     #[error("storage: {0}")]

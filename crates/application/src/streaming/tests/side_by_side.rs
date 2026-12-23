@@ -391,9 +391,11 @@ async fn side_by_side(seed: u64) -> Result<(), String> {
         while !stop.get() {
             let changes = SendChanges::new(&w.tokens, &w.drive, &w.state);
             if let Some(Ok(u)) = changes.next(&w.account).await {
-                undone
-                    .borrow_mut()
-                    .extend(u.into_iter().map(|u| format!("{} {}", u.name, u.error)));
+                undone.borrow_mut().extend(
+                    u.undone
+                        .into_iter()
+                        .map(|u| format!("{} {}", u.name, u.error)),
+                );
             }
             tokio::task::yield_now().await;
         }
