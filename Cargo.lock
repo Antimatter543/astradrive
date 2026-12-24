@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-cache"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-dbus"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "tokio",
@@ -143,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-fuse"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-google"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-keyring"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-localfs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-adapter-sqlite"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-domain",
  "futures-util",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-adapter-dbus",
  "astradrive-application",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-composition"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-adapter-cache",
  "astradrive-adapter-config",
@@ -246,14 +246,14 @@ dependencies = [
 
 [[package]]
 name = "astradrive-domain"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "astradrive-gui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-adapter-dbus",
  "astradrive-application",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "astradrive-i18n"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "astradrive-application",
  "astradrive-domain",

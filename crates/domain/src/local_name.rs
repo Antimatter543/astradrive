@@ -40,15 +40,21 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// Local files never uploaded: temporary and lock files of common editors and
-/// file managers.
+/// Local files never uploaded: temporary, lock and autosave files of common
+/// editors and file managers. Only names no one gives a file of their own: a
+/// file taken for one of these by mistake is silently never backed up.
 pub fn is_ignored(name: &str) -> bool {
-    const PREFIXES: [&str; 3] = [".~lock.", "~$", ".goutputstream-"];
-    const SUFFIXES: [&str; 4] = [".swp", ".swo", ".swx", "~"];
+    // LibreOffice, Microsoft Office, GLib, Emacs (lock files).
+    const PREFIXES: [&str; 4] = [".~lock.", "~$", ".goutputstream-", ".#"];
+    // Vim and nano, Kate, backups.
+    const SUFFIXES: [&str; 5] = [".swp", ".swo", ".swx", ".kate-swp", "~"];
     const NAMES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
     PREFIXES.iter().any(|p| name.starts_with(p))
         || SUFFIXES.iter().any(|s| name.ends_with(s))
         || NAMES.contains(&name)
+        // Emacs' and Krita's autosaves: `#notes.txt#`, `.art.kra-autosave.kra`.
+        || (name.len() > 2 && name.starts_with('#') && name.ends_with('#'))
+        || (name.starts_with('.') && name.ends_with("-autosave.kra"))
 }
 
 /// Name of the copy that keeps local changes when a file also changed in
@@ -235,12 +241,25 @@ mod tests {
             "~$report.docx",
             ".goutputstream-AB12",
             "notes.txt.swp",
+            ".notes.txt.kate-swp",
             "a.txt~",
+            ".#notes.txt",
+            "#notes.txt#",
+            ".art.kra-autosave.kra",
             ".DS_Store",
         ] {
             assert!(is_ignored(name), "{name}");
         }
-        for name in ["report.odt", "lock.txt", ".bashrc", "~notes"] {
+        for name in [
+            "report.odt",
+            "lock.txt",
+            ".bashrc",
+            "~notes",
+            "#1 song.mp3",
+            "#",
+            "my-autosave.kra",
+            "kate-swp",
+        ] {
             assert!(!is_ignored(name), "{name}");
         }
     }
